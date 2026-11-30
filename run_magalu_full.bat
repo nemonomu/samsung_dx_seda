@@ -1,5 +1,6 @@
 @echo off
 setlocal
+if not "%SEDA_COMBINED_RETAILER_RUN%"=="1" set "SEDA_TELEGRAM_RUN_SCOPE=standalone"
 REM Run a single Magalu product line end-to-end. Usage: run_magalu_full.bat <TV|REF|LDY>
 if "%~1"=="" (echo Usage: %~nx0 ^<TV^|REF^|LDY^> & exit /b 1)
 set "SEDA_LINE=%~1"

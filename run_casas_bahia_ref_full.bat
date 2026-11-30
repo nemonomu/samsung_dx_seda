@@ -1,5 +1,6 @@
 @echo off
 setlocal
+if not "%SEDA_COMBINED_RETAILER_RUN%"=="1" set "SEDA_TELEGRAM_RUN_SCOPE=standalone"
 
 cd /d "%~dp0"
 

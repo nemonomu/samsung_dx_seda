@@ -4,7 +4,8 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-from seda.common.retailer_runner import configure_retailer, run_module, step_env
+from seda.common.retailer_runner import _log_line, configure_retailer, run_module, step_env
+from seda.common.telegram_alerts import watch_collection_step
 from seda.detail_publish import assert_detail_publish_complete
 from seda.step00_config import csv_count, dated_run_root, product_line, run_root
 from seda.zenrows_usage import start_execution as start_zenrows_usage_execution
@@ -262,7 +263,8 @@ def run_retailer_orchestrator(retailer_key, package_name, description):
         help="Product line key, e.g. TV, REF, LDY.",
     )
     args = parser.parse_args()
-    os.environ["SEDA_PRODUCT_LINE"] = str(args.product_line).strip().upper()
+    product = str(args.product_line).strip().upper()
+    os.environ["SEDA_PRODUCT_LINE"] = product
     if force_dated_run_root or not explicit_run_root:
         os.environ["SEDA_RUN_ROOT"] = str(dated_run_root(retailer=retailer_key))
     chosen = selected_steps(args, steps)
@@ -275,23 +277,33 @@ def run_retailer_orchestrator(retailer_key, package_name, description):
         return
     if not args.dry_run:
         start_zenrows_usage_execution()
+    log_file = os.environ.get("SEDA_RUN_LOG_FILE", "").strip()
+
+    def watch(step):
+        return watch_collection_step(
+            retailer_key, product, step, dry_run=args.dry_run,
+            log=lambda message: _log_line(message, log_file),
+        )
+
     for group, shared_listing in _execution_groups(retailer_key, package_name, chosen):
         if shared_listing:
-            code = run_module(
-                "seda.casas_bahia.listing_worker",
-                env=step_env(retailer_key, group[0].env),
-                dry_run=args.dry_run,
-                args=[step.module for step in group],
-            )
-            if code:
-                raise SystemExit(code)
+            with watch("shared_listing"):
+                code = run_module(
+                    "seda.casas_bahia.listing_worker",
+                    env=step_env(retailer_key, group[0].env),
+                    dry_run=args.dry_run,
+                    args=[step.module for step in group],
+                )
+                if code:
+                    raise SystemExit(code)
             continue
         for step in group:
-            if _requires_detail_completion(step) and not args.dry_run:
-                assert_detail_publish_complete(run_root())
-            code = run_module(step.module, env=step_env(retailer_key, step.env), dry_run=args.dry_run)
-            if code:
-                raise SystemExit(code)
+            with watch(step.name):
+                if _requires_detail_completion(step) and not args.dry_run:
+                    assert_detail_publish_complete(run_root())
+                code = run_module(step.module, env=step_env(retailer_key, step.env), dry_run=args.dry_run)
+                if code:
+                    raise SystemExit(code)
 
 
 def _configure_combined_db_mode():

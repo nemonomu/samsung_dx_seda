@@ -1,5 +1,6 @@
 @echo off
 setlocal
+set "SEDA_TELEGRAM_RUN_SCOPE=all"
 
 cd /d "%~dp0"
 

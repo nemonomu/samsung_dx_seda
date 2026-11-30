@@ -3,6 +3,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from seda.common.telegram_alerts import record_collection_output
 from seda.step00_config import dated_run_root, product_line
 
 
@@ -79,12 +80,19 @@ def _call_with_live_log(command, env, log_file):
     except OSError as exc:
         print(f"[run] log file disabled: {type(exc).__name__}: {exc}", flush=True)
         handle = None
+    observe_output = record_collection_output
     try:
         for line in process.stdout:
             print(line, end="", flush=True)
             if handle:
                 handle.write(line)
                 handle.flush()
+            if observe_output is not None:
+                try:
+                    observe_output(line)
+                except Exception:
+                    # Alert metadata must never interrupt the stage's output stream.
+                    observe_output = None
     finally:
         if handle:
             handle.close()

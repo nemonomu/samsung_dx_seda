@@ -2,6 +2,7 @@
 .env.*
 seda/.env
 seda/.env.*
+/telegram_config.json
 erd.xlsx
 *.erd
 references/
