@@ -231,7 +231,7 @@ class MagaluProfileCleanupTest(unittest.TestCase):
             text.index('set "SEDA_BATCH_EXIT_CODE=0"') : text.index("\n:run_magalu\n")
         ]
         self.assertNotIn("exit /b 1", main_flow)
-        self.assertGreaterEqual(main_flow.count("goto :finish"), 6)
+        self.assertEqual(main_flow.count("goto :finish"), 1)
 
     def _profile(self, name, age_hours=0):
         path = self.root / name
