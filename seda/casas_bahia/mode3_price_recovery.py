@@ -244,16 +244,32 @@ def backfill_mode3_prices(rows, *, checkpoint_every=25, trace_rows=None,
         return rows
     owned = BrowserPriceFetcher() if fetcher is None else None
     fetcher = owned if owned is not None else fetcher
+    backups = []
+    if owned is not None:
+        from .price_backups import PriceBackupFetcher
+        backups = [(PriceBackupFetcher(route), {}) for route in ('search', 'zenrows')]
     cache = {} if cache is None else cache
     recovered = 0
     _notice(f"[seda] casas mode=3 price_recovery candidates={len(candidates)} "
             "source=browser_api seller_policy=original_listing_or_verified_candidate max_calls_per_identity=1")
     try:
         for position, (index, row) in enumerate(candidates, 1):
+            review_cache = cache
             diagnostics = getattr(fetcher, "request_diagnostics", None)
             diagnostic_start = len(diagnostics) if isinstance(diagnostics, list) else 0
             try:
                 updated, success, method, result, detail = _recover_row(row, cache, fetcher, append_token)
+                for backup, backup_cache in backups:
+                    if success:
+                        break
+                    updated, success, method, result, backup_detail = _recover_row(
+                        row, backup_cache, backup, append_token)
+                    review_cache = backup_cache
+                    method = 'casas_bahia_mode3_price_' + backup.route
+                    detail += (';backup:' + backup.route + ';status:' + str(result['status_code'])
+                               + ';error:' + result['error'] + ';' + backup_detail)
+                    if success:
+                        updated['fetch_method'] = append_token(updated.get('fetch_method', ''), method)
                 row.update(updated)
             except Exception:
                 # Optional quote recovery cannot abort the remaining detail rows.
@@ -280,12 +296,17 @@ def backfill_mode3_prices(rows, *, checkpoint_every=25, trace_rows=None,
             _notice(f"[seda] casas mode=3 price_recovery row={index} {detail} "
                     f"success={str(success).lower()} error={result['error'] or 'none'}")
             if not success:
-                _review_notice(row, result, cache, index)
+                _review_notice(row, result, review_cache, index)
             if checkpoint_writer is not None and checkpoint_every and position % checkpoint_every == 0:
                 checkpoint_writer(rows)
         if checkpoint_writer is not None and (not checkpoint_every or len(candidates) % checkpoint_every):
             checkpoint_writer(rows)
     finally:
+        for backup, _ in backups:
+            try:
+                backup.close()
+            except Exception:
+                _notice('[seda] casas mode=3 price_recovery backup_close_failed=true')
         if owned is not None:
             try:
                 owned.close()

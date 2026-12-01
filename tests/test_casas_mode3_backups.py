@@ -1,0 +1,92 @@
+from datetime import datetime
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from seda import step08_detail_enrichment as detail
+from seda.casas_bahia import listing_modes, browser_api, search_fallback, price_backups
+from seda.casas_bahia import mode3_price_recovery as recovery, mode3_prices
+from seda.magalu import zenrows_client
+from seda.step15_final_output import _format_row
+from test_casas_mode3_price_recovery import row, offer, reply
+from test_casas_bahia_listing_hybrid import _listing_html, _blocked_result, _successful_result, TV_URL
+
+
+@pytest.fixture(autouse=True)
+def isolated(monkeypatch):
+    monkeypatch.setenv('SEDA_PRODUCT_LINE', 'TV')
+    monkeypatch.setenv('SEDA_CASAS_BAHIA_LISTING_MODE', '3')
+    monkeypatch.setenv('SEDA_CASAS_BAHIA_API_ENRICH', '1')
+    monkeypatch.setattr(search_fallback, '_SESSION', None)
+    monkeypatch.setattr(browser_api, '_SESSION', None)
+    monkeypatch.setattr(price_backups, 'pace', lambda: None)
+
+
+@pytest.mark.parametrize('winning_route', ['api', 'search', 'zenrows', None])
+def test_listing_actual_mode_dispatch_order(monkeypatch, winning_route):
+    calls = []
+    def primary(*args, **kwargs):
+        calls.append('api')
+        return _successful_result() if winning_route == 'api' else _blocked_result()
+    def search(url):
+        calls.append('search')
+        if winning_route == 'search':
+            return search_fallback.admit(_listing_html(), url, {})
+        raise RuntimeError('failed')
+    def paid(*args, **kwargs):
+        calls.append('zenrows')
+        return SimpleNamespace(success=True, status_code=200, error='',
+                               text=_listing_html() if winning_route == 'zenrows' else '<html>error</html>')
+    monkeypatch.setattr(browser_api, 'fetch_listing', primary)
+    monkeypatch.setattr(search_fallback, 'SearchSession', lambda: SimpleNamespace(listing=search, pace=lambda: None, page_ids={}))
+    monkeypatch.setattr(zenrows_client, 'request_url', paid)
+    result = listing_modes.fetch_listing(TV_URL, mode='3')
+    assert result['success'] == (winning_route is not None)
+    expected = {'api':['api'], 'search':['api','search'], 'zenrows':['api','search','zenrows'],
+                None:['api','search','zenrows','zenrows']}
+    assert calls == expected[winning_route]
+
+
+def test_backup_rejects_wrong_page_and_repeated_page():
+    with pytest.raises(Exception, match='requested_page_mismatch'):
+        search_fallback.admit(_listing_html(), TV_URL.replace('page=1','page=2'), {})
+    pages = {}
+    search_fallback.admit(_listing_html(), TV_URL, pages)
+    with pytest.raises(Exception, match='earlier_page_repeated'):
+        search_fallback.admit(_listing_html(page=2), TV_URL.replace('page=1','page=2'), pages)
+
+
+@pytest.mark.parametrize('winner', ['api','search','zenrows',None])
+def test_price_actual_backfill_order_and_final_output(monkeypatch, winner):
+    calls = []
+    def fetcher(route):
+        def fetch(products, **kwargs):
+            calls.append(route)
+            # HTTP 200 with wrong SKU must continue, not count as success.
+            return reply(offer() if winner == route else offer(skuId='999'))
+        result = Mock(side_effect=fetch)
+        result.route = route
+        return result
+    monkeypatch.setattr(recovery, 'BrowserPriceFetcher', lambda: fetcher('api'))
+    monkeypatch.setattr(price_backups, 'PriceBackupFetcher', fetcher)
+    sources = [row(), row(), row(final_sku_price='R$50,00',parse_status='listing')]
+    detail._backfill_casas_listing_prices(sources)
+    expected = ['api','search','zenrows'] if winner is None else ['api','search','zenrows'][:['api','search','zenrows'].index(winner)+1]
+    assert calls == expected  # duplicates reuse each route's separate cache
+    assert sources[2]['final_sku_price'] == 'R$50,00'
+    for source in sources[:2]:
+        assert mode3_prices.pending(source) == (winner is None)
+        assert _format_row(source, datetime(2026,12,1))['final_sku_price'] == ('' if winner is None else 'R$3.558,90')
+
+
+def test_paid_price_uses_exact_sku_and_central_client(monkeypatch):
+    monkeypatch.setattr(price_backups.price_api, '_headers', lambda: {})
+    monkeypatch.setattr(price_backups.price_api, '_params', lambda: {'cep':'01010010'})
+    request = Mock(return_value=SimpleNamespace(success=True,status_code=200,text='{"Ofertas": []}'))
+    monkeypatch.setattr(zenrows_client, 'request_json', request)
+    result = price_backups.PriceBackupFetcher('zenrows')([{'id':'87459673','sku':'55071153','lojista':'22161'}])
+    assert result['success'] and result['offers'] == []
+    assert request.call_args.args[1]['produtos'] == []
+    assert request.call_args.args[1]['skus']
+    assert 'IdRegiao=126000' in request.call_args.args[0]

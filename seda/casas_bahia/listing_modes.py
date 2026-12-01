@@ -37,8 +37,9 @@ def fetch_listing(url, timeout=None, mode=None):
         return fetch_hybrid(url, timeout=timeout)
     if selected == "3":
         from .browser_api import fetch_listing as fetch_browser_api
+        from .search_fallback import fetch_listing as fetch_backup
 
-        return fetch_browser_api(url, timeout=timeout)
+        return fetch_backup(url, timeout=timeout, primary=fetch_browser_api(url, timeout=timeout))
     if selected == "4":
         from .browser_api_url_first import fetch_listing as fetch_url_first
 
@@ -73,10 +74,11 @@ def _fetch_rest(url, timeout):
 def close_browsers():
     from . import browser_api, browser_listing, browser_api_url_first, browser_listing_url_first
     from . import rest_url_first
+    from . import search_fallback
 
     rest_url_first.clear_state()
 
-    for client in (browser_api, browser_listing, browser_api_url_first, browser_listing_url_first):
+    for client in (browser_api, browser_listing, browser_api_url_first, browser_listing_url_first, search_fallback):
         try:
             client.close_browser()
         except Exception as exc:

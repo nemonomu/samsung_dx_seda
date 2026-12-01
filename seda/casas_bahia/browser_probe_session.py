@@ -84,8 +84,9 @@ def _prepare_driver(uc, root, major):
 class ProbeBrowserSession(browser_listing._BrowserSession):
     """Fresh headed Chrome; no dependency on a GCP user's prior Chrome login."""
 
-    def __init__(self):
+    def __init__(self, *, start_minimized=False):
         super().__init__()
+        self.start_minimized = start_minimized
         self._owned_root = None
         self._owned_parent = None
         self._cleanup_blocked = False
@@ -107,6 +108,8 @@ class ProbeBrowserSession(browser_listing._BrowserSession):
             options = uc.ChromeOptions()
             for argument in _OPTIONS:
                 options.add_argument(argument)
+            if self.start_minimized:
+                options.add_argument('--start-minimized')
             options.set_capability("goog:loggingPrefs", {"performance": "ALL"})
             if options.debugger_address:
                 raise browser_listing.EvidenceError("existing_browser_attachment_rejected")
