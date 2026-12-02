@@ -1,7 +1,10 @@
 @echo off
 setlocal
+if not "%SEDA_COMBINED_RETAILER_RUN%"=="1" set "SEDA_TELEGRAM_RUN_SCOPE=standalone"
 
 cd /d "%~dp0"
+
+set "SEDA_CASAS_BAHIA_LISTING_MODE=3"
 
 if not exist "%~dp0seda\casas_bahia\log" mkdir "%~dp0seda\casas_bahia\log"
 for /f %%i in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd_HHmmss"') do set "SEDA_RUN_TIMESTAMP=%%i"
@@ -21,11 +24,14 @@ if not defined SEDA_CASAS_BAHIA_LAST_KNOWN_DB_FALLBACK set SEDA_CASAS_BAHIA_LAST
 if not defined SEDA_CASAS_BAHIA_LAST_KNOWN_HISTORY_LIMIT set SEDA_CASAS_BAHIA_LAST_KNOWN_HISTORY_LIMIT=30
 if not defined SEDA_CASAS_BAHIA_LAST_KNOWN_DB_TIMEOUT_MS set SEDA_CASAS_BAHIA_LAST_KNOWN_DB_TIMEOUT_MS=15000
 
-if not defined SEDA_POSTAL_CODE set SEDA_POSTAL_CODE=01001-001
+rem Fixed SEDA collection destination; override inherited postal settings.
+set "SEDA_POSTAL_CODE=01010-010"
+set "SEDA_CASAS_BAHIA_ZIPCODE=%SEDA_POSTAL_CODE:-=%"
 set SEDA_FETCH_MODE=graphql
 set SEDA_RETRY_SLEEP_SECONDS=0
 
 call :log "[SEDA] log file: %SEDA_RUN_LOG_FILE%"
+call :log "[SEDA] Casas Bahia listing mode=%SEDA_CASAS_BAHIA_LISTING_MODE% (uc_api)"
 call :log "[SEDA] Casas Bahia TV full run started"
 call python -m seda.casas_bahia.casas_bahia_orchestrator --product-line TV --all
 if errorlevel 1 goto :failed

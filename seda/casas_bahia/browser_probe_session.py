@@ -4,6 +4,7 @@ Only this session's fresh profile, driver copy and private provisioning cache
 are owned. Existing Chrome profiles and login state are never used.
 """
 
+import json
 import os
 from pathlib import Path
 import re
@@ -11,12 +12,27 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import time
 
 from . import browser_listing
 
 
 _TEMP_PREFIX = "seda_casas_mode3_"
 _OPTIONS = ("--disable-gpu", "--no-sandbox", "--no-first-run", "--no-default-browser-check")
+
+
+def _timed_startup(stage, call, *args, **kwargs):
+    started = time.monotonic()
+    print(f"[seda] casas_bahia mode=3 probe_browser stage={stage} start", flush=True)
+    try:
+        result = call(*args, **kwargs)
+    except Exception as exc:
+        print(f"[seda] casas_bahia mode=3 probe_browser stage={stage} error={type(exc).__name__} "
+              f"seconds={time.monotonic() - started:.3f}", flush=True)
+        raise
+    print(f"[seda] casas_bahia mode=3 probe_browser stage={stage} success=true "
+          f"seconds={time.monotonic() - started:.3f}", flush=True)
+    return result
 
 
 def _driver_major(executable):
@@ -68,8 +84,9 @@ def _prepare_driver(uc, root, major):
 class ProbeBrowserSession(browser_listing._BrowserSession):
     """Fresh headed Chrome; no dependency on a GCP user's prior Chrome login."""
 
-    def __init__(self):
+    def __init__(self, *, start_minimized=False):
         super().__init__()
+        self.start_minimized = start_minimized
         self._owned_root = None
         self._owned_parent = None
         self._cleanup_blocked = False
@@ -82,15 +99,17 @@ class ProbeBrowserSession(browser_listing._BrowserSession):
         executable = os.getenv("SEDA_CASAS_BAHIA_CHROME_PATH") or uc.find_chrome_executable()
         if not executable or not Path(executable).is_file():
             raise browser_listing.EvidenceError("chrome_executable_missing")
-        self.major = browser_listing._chrome_major(executable)
+        self.major = _timed_startup("chrome_version", browser_listing._chrome_major, executable)
         print(f"[seda] casas_bahia mode=3 probe_browser detected_browser_major={self.major}", flush=True)
         self._owned_parent = Path(tempfile.gettempdir()).resolve()
         self._owned_root = Path(tempfile.mkdtemp(prefix=_TEMP_PREFIX, dir=str(self._owned_parent))).absolute()
         try:
-            private_driver, driver_source = _prepare_driver(uc, self._owned_root, self.major)
+            private_driver, driver_source = _timed_startup("driver_prepare", _prepare_driver, uc, self._owned_root, self.major)
             options = uc.ChromeOptions()
             for argument in _OPTIONS:
                 options.add_argument(argument)
+            if self.start_minimized:
+                options.add_argument('--start-minimized')
             options.set_capability("goog:loggingPrefs", {"performance": "ALL"})
             if options.debugger_address:
                 raise browser_listing.EvidenceError("existing_browser_attachment_rejected")
@@ -98,7 +117,7 @@ class ProbeBrowserSession(browser_listing._BrowserSession):
             # Keep an owned reference even if UC raises partway through startup.
             driver = owned_type.__new__(owned_type)
             self.driver = driver
-            owned_type.__init__(
+            _timed_startup("chrome_start", owned_type.__init__,
                 driver, options=options, browser_executable_path=str(executable),
                 driver_executable_path=str(private_driver),
                 user_data_dir=str(self._owned_root / "chrome_profile"),
@@ -125,6 +144,47 @@ class ProbeBrowserSession(browser_listing._BrowserSession):
         # The successful probe used these values, irrespective of global
         # transport timeout, headless or hybrid evidence-wait settings.
         return super().fetch(url, timeout=45, wait_seconds=30)
+
+    def prepare_api(self, url, timeout=None, *, restart_browser=None):
+        """Prepare a mode-3 API context without admitting SSR output rows."""
+        from .browser_api_document import prepare
+
+        return prepare(self, url, restart_browser=restart_browser)
+
+    def _enrich(self, raw, url, price_payloads):
+        from .mode3_prices import enrich
+        return enrich(raw, url, price_payloads)
+
+    def _prepare_document(self, raw):
+        """Adapt the root-state SSR layout for mode 3, before strict validation.
+
+        Mode 2 uses the base identity hook. Mode 4 has its own fetch loop.
+        Never synthesize page/sort, price, or seller evidence here.
+        """
+        from seda.parsers import extract_next_data
+
+        payload = extract_next_data(raw)
+        if not isinstance(payload, dict):
+            return raw
+        props = payload.get("props")
+        if not isinstance(props, dict):
+            return raw
+        page_props = props.get("pageProps", {})
+        if not isinstance(page_props, dict) or "initialState" in page_props:
+            return raw
+        state = props.get("initialState")
+        if not isinstance(state, dict) or not isinstance(state.get("search"), dict):
+            return raw
+
+        # Keep the real HTML and original root state; expose only an equivalent
+        # path to the existing parser and all existing SSR admission checks.
+        props["pageProps"] = dict(page_props, initialState=state)
+        encoded = json.dumps(payload, ensure_ascii=False).replace("<", "\\u003c").replace("&", "\\u0026")
+        prepared, count = browser_listing._NEXT_SCRIPT.subn(
+            lambda match: match[1] + encoded + match[3], raw)
+        if count != 1:
+            raise browser_listing.EvidenceError("next_data_script_count_invalid")
+        return prepared
 
     def _remove_owned_root(self):
         root, parent = self._owned_root, self._owned_parent

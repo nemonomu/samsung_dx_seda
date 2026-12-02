@@ -3,6 +3,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from seda.common.telegram_alerts import record_collection_output
 from seda.step00_config import dated_run_root, product_line
 
 
@@ -36,6 +37,14 @@ def run_module(module_name, env=None, dry_run=False, *, args=None):
     _log_line(f"[run] {' '.join(command)}", log_file)
     if dry_run:
         return 0
+    if module_name.startswith('seda.casas_bahia.'):
+        from seda.casas_bahia.diagnostics import stage_span
+        with stage_span(module_name, merged_env) as span:
+            code = (subprocess.call(command, env=merged_env, cwd=PROJECT_ROOT) if not log_file
+                    else _call_with_live_log(command, merged_env, log_file))
+            span.update(exit_code=code, success=code == 0,
+                        reason='completed' if code == 0 else 'stage_failed')
+            return code
     if not log_file:
         return subprocess.call(command, env=merged_env, cwd=PROJECT_ROOT)
     return _call_with_live_log(command, merged_env, log_file)
@@ -71,12 +80,19 @@ def _call_with_live_log(command, env, log_file):
     except OSError as exc:
         print(f"[run] log file disabled: {type(exc).__name__}: {exc}", flush=True)
         handle = None
+    observe_output = record_collection_output
     try:
         for line in process.stdout:
             print(line, end="", flush=True)
             if handle:
                 handle.write(line)
                 handle.flush()
+            if observe_output is not None:
+                try:
+                    observe_output(line)
+                except Exception:
+                    # Alert metadata must never interrupt the stage's output stream.
+                    observe_output = None
     finally:
         if handle:
             handle.close()

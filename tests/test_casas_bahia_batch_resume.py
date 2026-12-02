@@ -16,6 +16,8 @@ BATCH_SOURCE = Path(__file__).resolve().parents[1] / "run_casas_bahia_tv_ref_ldy
 WORK_ROOT = None
 CMD = Path(r"C:\Windows\System32\cmd.exe")
 CAPTURE_FIELDS = (
+    "SEDA_POSTAL_CODE",
+    "SEDA_CASAS_BAHIA_ZIPCODE",
     "SEDA_CASAS_BAHIA_LISTING_MODE",
     "SEDA_CASAS_BAHIA_SEARCH_RETRIES",
     "SEDA_RUN_DATE",
@@ -89,8 +91,9 @@ class CasasBatchResumeTests(unittest.TestCase):
             self.assertTrue(set(runtime).issubset(CAPTURE_FIELDS))
             child_env.update(runtime)
         if fail:
-            self.assertIn(fail, ("TV", "REF", "LDY"))
-            child_env[f"HARNESS_{fail}_EXIT"] = "7"
+            for category in ([fail] if isinstance(fail, str) else fail):
+                self.assertIn(category, ("TV", "REF", "LDY"))
+                child_env[f"HARNESS_{category}_EXIT"] = "7"
         self.capture.unlink(missing_ok=True)
         # cwd is the fixture root; avoiding a quoted nested absolute command
         # also avoids Windows' different CRT/CMD quote-escaping rules.
@@ -116,6 +119,23 @@ class CasasBatchResumeTests(unittest.TestCase):
         self.assertIsNone(current, "stub capture must contain complete calls")
         return result, calls
 
+    def test_postal_default_reaches_all_product_line_processes(self):
+        result, calls = self.run_batch()
+        self.assert_success_chain(result, calls, mode="3")
+        self.assertEqual([call["SEDA_POSTAL_CODE"] for call in calls], ["01010-010"] * 3)
+
+    def test_inherited_postal_destinations_are_replaced(self):
+        for resume in (False, True):
+            with self.subTest(resume=resume):
+                args = ["4", "--resume-tv-detail", "20260923", "308"] if resume else []
+                result, calls = self.run_batch(args, runtime={
+                    "SEDA_POSTAL_CODE": "01001-001",
+                    "SEDA_CASAS_BAHIA_ZIPCODE": "01311000",
+                })
+                self.assert_success_chain(result, calls, resume=resume, mode="4" if resume else "3")
+                self.assertEqual([call["SEDA_POSTAL_CODE"] for call in calls], ["01010-010"] * 3)
+                self.assertEqual([call["SEDA_CASAS_BAHIA_ZIPCODE"] for call in calls], ["01010010"] * 3)
+
     def assert_success_chain(self, result, calls, *, resume=False, mode="4"):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(len(calls), 3, result.stdout + result.stderr)
@@ -135,8 +155,8 @@ class CasasBatchResumeTests(unittest.TestCase):
                     self.assertEqual(call["SEDA_DETAIL_TARGET_CSV"], "")
                     self.assertEqual(call["SEDA_CASAS_BAHIA_ZENROWS_FIELD_FALLBACK"], "1")
 
-    def test_no_argument_uses_default_mode_one(self):
-        self.assert_success_chain(*self.run_batch(), mode="1")
+    def test_no_argument_uses_default_mode_three(self):
+        self.assert_success_chain(*self.run_batch(), mode="3")
 
     def test_mode_one_one_logs_explicit_url_first_rest_label(self):
         result, calls = self.run_batch(["1-1"])
@@ -144,7 +164,7 @@ class CasasBatchResumeTests(unittest.TestCase):
         self.assertIn("listing mode=1-1 (rest_api_url_first)", result.stdout)
 
     def test_restored_mode_one_preserves_retry_configuration(self):
-        for args in ([], ["1"]):
+        for args in (["1"],):
             for configured in (None, "4"):
                 runtime = {} if configured is None else {"SEDA_CASAS_BAHIA_SEARCH_RETRIES": configured}
                 result, calls = self.run_batch(args, runtime=runtime)
@@ -180,19 +200,24 @@ class CasasBatchResumeTests(unittest.TestCase):
             self.assertEqual(call["SEDA_DETAIL_OUTPUT_CSV"], "")
             self.assertEqual(call["SEDA_CASAS_BAHIA_ZENROWS_FIELD_FALLBACK"], "1")
 
-    def test_resume_failures_stop_at_first_failed_category(self):
-        for index, category in enumerate(("TV", "REF", "LDY"), 1):
+    def test_resume_failures_continue_remaining_categories(self):
+        for category in ("TV", "REF", "LDY"):
             with self.subTest(category=category):
                 result, calls = self.run_batch(["4", "--resume-tv-detail", "20260923", "308"], fail=category)
                 self.assertNotEqual(result.returncode, 0)
-                self.assertEqual(len(calls), index, result.stdout + result.stderr)
+                self.assertEqual(len(calls), 3, result.stdout + result.stderr)
+                self.assertIn(f"completed with failures: {category}", result.stdout)
 
-    def test_normal_failures_remain_fail_fast(self):
-        for index, category in enumerate(("TV", "REF", "LDY"), 1):
-            with self.subTest(category=category):
-                result, calls = self.run_batch(["4"], fail=category)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertEqual(len(calls), index, result.stdout + result.stderr)
+    def test_normal_failures_continue_and_aggregate_all_failed_categories(self):
+        for failures in (("TV",), ("REF",), ("LDY",), ("TV", "REF"),
+                         ("TV", "LDY"), ("REF", "LDY"), ("TV", "REF", "LDY")):
+            with self.subTest(failures=failures):
+                result, calls = self.run_batch(fail=failures)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual([call["ARGS"].split()[3] for call in calls], ["TV", "REF", "LDY"])
+                self.assertIn("completed with failures: " + " ".join(failures), result.stdout)
+                for category in failures:
+                    self.assertIn(f"{category} full run failed", result.stdout)
 
     def test_resume_rejects_legacy_modes_before_any_python(self):
         for mode in ("1", "1-1", "2", "3"):
@@ -234,7 +259,7 @@ class CasasBatchResumeTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertEqual(calls, [])
 
-    def test_missing_preflight_file_stops_before_any_python(self):
+    def test_missing_tv_resume_file_skips_tv_but_runs_ref_ldy(self):
         for relative in PRECHECK_FILES:
             with self.subTest(relative=relative):
                 path = self.tv_root / relative
@@ -242,7 +267,8 @@ class CasasBatchResumeTests(unittest.TestCase):
                 try:
                     result, calls = self.run_batch(["4", "--resume-tv-detail", "20260923", "308"])
                     self.assertNotEqual(result.returncode, 0)
-                    self.assertEqual(calls, [])
+                    self.assertEqual([call["ARGS"].split()[3] for call in calls], ["REF", "LDY"])
+                    self.assertIn("completed with failures: TV", result.stdout)
                 finally:
                     path.write_text("fixture-only\n", encoding="utf-8")
 

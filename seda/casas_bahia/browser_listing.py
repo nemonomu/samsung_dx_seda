@@ -314,12 +314,15 @@ _DIAGNOSTIC_NUMBERS = {
     "page_load_timeout_seconds", "evidence_wait_limit_seconds",
     "fetch_seconds_before_diagnostic", "ready_state_probe_seconds",
     "selected_document_response_count", "current_price_response_count", "performance_event_count",
+    "dom_product_count", "dom_probe_seconds", "top_document_request_count", "top_document_redirect_count",
 }
 _DIAGNOSTIC_FLAGS = {
     "navigation_raised", "navigation_timeout", "new_loader_observed",
     "selected_document_response_seen", "selected_document_loading_finished",
     "selected_document_loading_failed", "selected_document_canceled",
     "selected_document_cached", "selected_document_service_worker",
+    "dom_probe_succeeded", "dom_next_data_present", "dom_next_data_valid", "dom_products_present",
+    "diagnostic_frame_matches_decision", "diagnostic_frame_stable", "document_url_matches_requested",
 }
 _NETWORK_ERROR_CODES = {
     "net::ERR_ABORTED", "net::ERR_TIMED_OUT", "net::ERR_CONNECTION_RESET",
@@ -349,6 +352,7 @@ def _public_browser_diagnostics(value):
     for key, allowed in (
         ("ready_state", {"loading", "interactive", "complete", "unavailable", "not_probed"}),
         ("document_network_error", _NETWORK_ERROR_CODES | {"none", "other"}),
+        ("document_stage", {"homepage", "listing"}),
     ):
         item = value.get(key)
         if isinstance(item, str) and item in allowed:
@@ -471,6 +475,13 @@ class _BrowserSession:
             except Exception:
                 pass
 
+    def _prepare_document(self, raw):
+        """Mode-specific input adaptation; admission checks remain below."""
+        return raw
+
+    def _enrich(self, raw, url, price_payloads):
+        return _enrich_document(raw, url, price_payloads)
+
     def fetch(self, url, timeout=None, *, wait_seconds=None):
         requested = _request_identity(url)
         diagnostic_started = time.perf_counter()
@@ -536,10 +547,11 @@ class _BrowserSession:
                         for request_id in [document_id] + price_ids:
                             if request_id not in body_cache:
                                 body_cache[request_id] = _response_body(self.driver, request_id)
+                        document_raw = self._prepare_document(body_cache[document_id])
                         price_payloads = [json.loads(body_cache[request_id]) for request_id in price_ids]
                         trace["price_response_count"] = len(price_ids)
-                        trace["price_coverage"] = _price_coverage(body_cache[document_id], price_payloads)
-                        html, ids, row_count = _enrich_document(body_cache[document_id], url, price_payloads)
+                        trace["price_coverage"] = _price_coverage(document_raw, price_payloads)
+                        html, ids, row_count = self._enrich(document_raw, url, price_payloads)
                         group = (requested[0], requested[2])
                         previous = self.page_ids.setdefault(group, {})
                         if any(old_page != requested[1] and old_ids == set(ids) for old_page, old_ids in previous.items()):

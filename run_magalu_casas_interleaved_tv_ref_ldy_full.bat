@@ -4,6 +4,10 @@ setlocal
 cd /d "%~dp0"
 
 for /f %%i in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd_HHmmss"') do set "SEDA_RUN_TIMESTAMP=%%i"
+if not exist "%~dp0seda\casas_bahia\log" mkdir "%~dp0seda\casas_bahia\log"
+if not defined SEDA_RUN_LOG_FILE set "SEDA_RUN_LOG_FILE=%~dp0seda\casas_bahia\log\magalu_casas_tv_ref_ldy_%SEDA_RUN_TIMESTAMP%.log"
+if not defined PYTHONUNBUFFERED set PYTHONUNBUFFERED=1
+if not defined PYTHONIOENCODING set PYTHONIOENCODING=utf-8
 if not defined SEDA_MAGALU_PROFILE_ROOT set "SEDA_MAGALU_PROFILE_ROOT=C:/tmp/seda_magalu_profiles"
 if not defined SEDA_MAGALU_BROWSER_PROFILE set "SEDA_MAGALU_BROWSER_PROFILE=C:/tmp/seda_magalu_profiles/run_magalu_casas_interleaved_tv_ref_ldy_%SEDA_RUN_TIMESTAMP%"
 if not defined SEDA_MAGALU_PROFILE_CLEANUP set "SEDA_MAGALU_PROFILE_CLEANUP=1"
@@ -15,7 +19,11 @@ set "SEDA_LOCAL_CLEANUP=1"
 set "SEDA_LOCAL_RETENTION_DAYS=3"
 
 rem Shared defaults for stable RDP full runs.
-if not defined SEDA_POSTAL_CODE set SEDA_POSTAL_CODE=01001-001
+rem Fixed SEDA collection destination; override inherited postal settings.
+set "SEDA_POSTAL_CODE=01010-010"
+set "SEDA_MAGALU_ZIP_CODE=%SEDA_POSTAL_CODE%"
+set "SEDA_MAGALU_SHIPPING_ZIP_CODE=%SEDA_POSTAL_CODE%"
+set "SEDA_CASAS_BAHIA_ZIPCODE=%SEDA_POSTAL_CODE:-=%"
 if not defined SEDA_TIMEOUT set SEDA_TIMEOUT=25
 if not defined SEDA_RETAILER_SWITCH_SLEEP_SECONDS set SEDA_RETAILER_SWITCH_SLEEP_SECONDS=0
 set "SEDA_COMBINED_RETAILER_RUN=1"
@@ -99,45 +107,33 @@ if not defined SEDA_CDP_CLOSE_EXISTING_TABS set SEDA_CDP_CLOSE_EXISTING_TABS=1
 if not defined SEDA_CDP_USER_DATA_DIR set SEDA_CDP_USER_DATA_DIR=C:\tmp\seda_casas_bahia_cdp_profile
 
 set "SEDA_BATCH_EXIT_CODE=0"
+call :log "[SEDA] combined run started %date% %time%"
+call :log "[SEDA] log file: %SEDA_RUN_LOG_FILE%"
 call :prepare_storage
 if errorlevel 1 (
     set "SEDA_BATCH_EXIT_CODE=1"
+    call :log "[SEDA] storage preparation failed; collection was not started"
     goto :finish
 )
 
 call :run_magalu TV
-if errorlevel 1 (
-    set "SEDA_BATCH_EXIT_CODE=1"
-    goto :finish
-)
+if errorlevel 1 set "SEDA_BATCH_EXIT_CODE=1"
 call :sleep_between
 
 call :run_casas TV
-if errorlevel 1 (
-    set "SEDA_BATCH_EXIT_CODE=1"
-    goto :finish
-)
+if errorlevel 1 set "SEDA_BATCH_EXIT_CODE=1"
 call :sleep_between
 
 call :run_magalu REF
-if errorlevel 1 (
-    set "SEDA_BATCH_EXIT_CODE=1"
-    goto :finish
-)
+if errorlevel 1 set "SEDA_BATCH_EXIT_CODE=1"
 call :sleep_between
 
 call :run_casas REF
-if errorlevel 1 (
-    set "SEDA_BATCH_EXIT_CODE=1"
-    goto :finish
-)
+if errorlevel 1 set "SEDA_BATCH_EXIT_CODE=1"
 call :sleep_between
 
 call :run_magalu LDY
-if errorlevel 1 (
-    set "SEDA_BATCH_EXIT_CODE=1"
-    goto :finish
-)
+if errorlevel 1 set "SEDA_BATCH_EXIT_CODE=1"
 call :sleep_between
 
 call :run_casas LDY
@@ -146,14 +142,14 @@ if errorlevel 1 set "SEDA_BATCH_EXIT_CODE=1"
 :finish
 call python -m seda.magalu.profile_cleanup finalize
 if errorlevel 1 (
-    echo [SEDA] Magalu browser profile cleanup failed
+    call :log "[SEDA] Magalu browser profile cleanup failed"
     if "%SEDA_BATCH_EXIT_CODE%"=="0" set "SEDA_BATCH_EXIT_CODE=1"
 )
 
 if "%SEDA_BATCH_EXIT_CODE%"=="0" (
-    echo [SEDA] Magalu/Casas Bahia interleaved TV/REF/LDY full run completed
+    call :log "[SEDA] Magalu/Casas Bahia interleaved TV/REF/LDY full run completed %date% %time%"
 ) else (
-    echo [SEDA] Magalu/Casas Bahia interleaved TV/REF/LDY full run failed
+    call :log "[SEDA] Magalu/Casas Bahia interleaved TV/REF/LDY full run failed %date% %time%"
 )
 exit /b %SEDA_BATCH_EXIT_CODE%
 
@@ -179,13 +175,19 @@ set "PRODUCT_LABEL=%~2"
 set "MODULE_NAME=%~3"
 set "PRODUCT_LINE=%~4"
 set "SEDA_RUN_ROOT="
-echo [SEDA] %RETAILER_LABEL% %PRODUCT_LABEL% full run started
+call :log "[SEDA] %RETAILER_LABEL% %PRODUCT_LABEL% full run started %date% %time%"
 call python -m %MODULE_NAME% --product-line %PRODUCT_LINE% --all
-if errorlevel 1 (
-    echo [SEDA] %RETAILER_LABEL% %PRODUCT_LABEL% full run failed
+set "SEDA_STAGE_EXIT_CODE=%errorlevel%"
+if not "%SEDA_STAGE_EXIT_CODE%"=="0" (
+    call :log "[SEDA] %RETAILER_LABEL% %PRODUCT_LABEL% full run failed exit=%SEDA_STAGE_EXIT_CODE% %date% %time%"
     exit /b 1
 )
-echo [SEDA] %RETAILER_LABEL% %PRODUCT_LABEL% full run completed
+call :log "[SEDA] %RETAILER_LABEL% %PRODUCT_LABEL% full run completed %date% %time%"
+exit /b 0
+
+:log
+echo %~1
+>> "%SEDA_RUN_LOG_FILE%" echo %~1
 exit /b 0
 
 :prepare_storage
@@ -193,16 +195,16 @@ set "SEDA_PRODUCT_LINE=TV"
 set "SEDA_RETAILERS=magalu"
 set "SEDA_ACTIVE_RETAILER=magalu"
 set "SEDA_RUN_ROOT="
-echo [SEDA] pruning expired run data before collection
+call :log "[SEDA] pruning expired run data before collection"
 call python -m seda.magalu.step12_local_cleanup
 if errorlevel 1 (
-    echo [SEDA] expired run data cleanup failed
+    call :log "[SEDA] expired run data cleanup failed"
     exit /b 1
 )
-echo [SEDA] pruning stale browser profiles and checking free disk space
+call :log "[SEDA] pruning stale browser profiles and checking free disk space"
 call python -m seda.magalu.profile_cleanup prepare
 if errorlevel 1 (
-    echo [SEDA] storage preflight failed; collection was not started
+    call :log "[SEDA] storage preflight failed; collection was not started"
     exit /b 1
 )
 exit /b 0
