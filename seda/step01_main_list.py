@@ -282,6 +282,7 @@ def _magalu_next_listing_stats(html_text, parsed_count=0):
         "dropped_products": max(0, len(products) - kept_count),
         "parsed_rows": parsed_count,
         "pagination_page": _safe_int((pagination or {}).get("page"), 0) if isinstance(pagination, dict) else 0,
+        "pagination_pages": _safe_int((pagination or {}).get("pages"), 0) if isinstance(pagination, dict) else 0,
         "pagination_size": _safe_int((pagination or {}).get("size"), 0) if isinstance(pagination, dict) else 0,
         "selected_sort_type": selected_sort.get("type", ""),
         "selected_sort_orientation": selected_sort.get("orientation", ""),
@@ -777,6 +778,9 @@ def _main_once():
                 )
             if target and unique_count >= target:
                 print(f"[seda] {run_id} {config.name} reached unique target {target}", flush=True)
+                break
+            if target and magalu_stats and page == magalu_stats["pagination_pages"]:
+                print(f"[seda] {run_id} Magalu reached verified last page {page}", flush=True)
                 break
             if target and no_growth_pages >= no_growth_limit:
                 print(

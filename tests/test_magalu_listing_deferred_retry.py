@@ -81,6 +81,32 @@ class MagaluListingDeferredRetryTests(unittest.TestCase):
             "SEDA_ALLOW_EMPTY_LISTING": "0",
         }
 
+    def test_verified_last_page_preserves_a_short_listing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            url = _url(1, "main")
+            search = _search(1, "aa00000001", "score")
+            search["pagination"].update(pages=1, records=1)
+            responses = [
+                FetchResult(url=url, text=search_api._as_next_data_html(search, url),
+                            status_code=200, method="zenrows"),
+                FetchResult(url=_url(2, "main"), text="", method="zenrows",
+                            error="empty_products"),
+            ]
+            with patch.dict(os.environ, self._env(root, "main"), clear=False), patch.object(
+                step01_main_list, "page_numbers", return_value=[1, 2]
+            ), patch.object(
+                step01_main_list, "unique_target", return_value=300
+            ), patch.object(
+                step01_main_list, "page_url", side_effect=lambda config, page, run_id=None: _url(page, run_id)
+            ), patch.object(step01_main_list, "fetch_url", side_effect=responses) as fetch:
+                step01_main_list._main_once()
+            self.assertEqual(fetch.call_count, 1)
+            manifest = json.loads((root / "main" / "manifest.json").read_text(encoding="utf-8"))
+            self.assertTrue(manifest["complete"])
+            self.assertFalse(manifest["unique_target_met"])
+            self.assertEqual(manifest["unique_count"], 1)
+
     def test_main_and_bsr_retry_only_failed_page_and_preserve_rank_order(self):
         for run_id, rank_field in (("main", "main_rank"), ("bsr", "bsr_rank")):
             with self.subTest(run_id=run_id), tempfile.TemporaryDirectory() as directory:
