@@ -1,6 +1,7 @@
 import json
 import os
 import time
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -740,6 +741,13 @@ def _main_once():
             for local_index, item in enumerate(parsed, start=1):
                 item["fetch_method"] = method
                 item[rank_field] = rank_offsets[retailer_key] + local_index
+                if (run_id == "main" and os.getenv("DX_COLUMN_EVIDENCE_DIR")
+                        and item.get("sku_status") and item.get("crawl_datetime")):
+                    try:
+                        item["column_observed_at"] = datetime.fromisoformat(
+                            item["crawl_datetime"]).astimezone().isoformat()
+                    except (OSError, TypeError, ValueError):
+                        pass
             rank_offsets[retailer_key] += len(parsed)
             rows.extend(parsed)
             for item in parsed:
@@ -834,7 +842,10 @@ def _main_once():
         # Keep an explicitly partial artifact as well as the usable downstream
         # CSV; the manifest retains every failed page and complete=False.
         write_csv(partial_output, rows, columns=OUTPUT_COLUMNS)
-    write_csv(output_path, rows, columns=OUTPUT_COLUMNS)
+    columns = OUTPUT_COLUMNS
+    if run_id == "main" and os.getenv("DX_COLUMN_EVIDENCE_DIR"):
+        columns = [*columns, "column_observed_at", "column_source_quote"]
+    write_csv(output_path, rows, columns=columns)
     if listing_fail_closed or legacy_mode_one:
         if complete:
             partial_output.unlink(missing_ok=True)

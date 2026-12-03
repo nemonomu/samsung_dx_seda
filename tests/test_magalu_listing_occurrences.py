@@ -96,25 +96,42 @@ def test_magalu_listing_defaults_to_the_same_unique_targets_as_ranking(monkeypat
 def test_magalu_column_evidence_preserves_source_sponsorship_per_batch(tmp_path, monkeypatch):
     from datetime import datetime
     import json
-    from seda import step15_final_output
+    from seda import step11_s3_sync, step15_final_output
 
     monkeypatch.setenv('SEDA_RUN_ROOT', str(tmp_path))
     monkeypatch.setenv('SEDA_PRODUCT_LINE', 'REF')
     monkeypatch.setenv('DX_COLUMN_EVIDENCE_DIR', str(tmp_path / 'evidence'))
+    monkeypatch.setenv('SEDA_S3_DEST', 's3://isolated-test/dx')
+    monkeypatch.setenv('SEDA_S3_DRY_RUN', '1')
     path = tmp_path / 'main/parsed/main_occurrences.csv'
     config.write_csv(path, [
         {'retailer': 'Magalu', 'product_url': OFFER, 'seller_id': 'mgshopgra'},
-        {'retailer': 'Magalu', 'product_url': AD_OFFER, 'seller_id': 'mgshopgra', 'sku_status': 'Patrocinado'},
-    ])
+        {'retailer': 'Magalu', 'product_url': AD_OFFER, 'seller_id': 'mgshopgra', 'sku_status': 'Patrocinado',
+         'column_observed_at': '2026-12-03T09:03:12-03:00'},
+    ], columns=[*config.OUTPUT_COLUMNS, 'column_observed_at'])
     (tmp_path / 'main/manifest.json').write_text(json.dumps({'complete': True, 'retailers': ['magalu'],
                                                           'output_path': str(path), 'rows': 2}), encoding='utf-8')
     step02_main_targets.main()
     now = datetime(2026, 12, 3, 13, 15, 16)
-    step15_final_output.publish_magalu_column_evidence(tmp_path, [
+    step15_final_output.publish_listing_column_evidence(tmp_path, [
         {'item': 'ad096c0587', 'account_name': 'Magalu', 'product_url': OFFER, 'sku_status': ''},
         {'item': 'ad096c0587', 'account_name': 'Magalu', 'product_url': OFFER.replace('mgshopgra', 'other')},
-    ], now)
-    saved = json.loads((tmp_path / 'evidence/SEDA/REF/magalu/2026-12-03/m_20261203_131516.json').read_bytes())
+    ], now, 'magalu')
+    relative = 'SEDA/REF/magalu/2026-12-03/m_20261203_131516.json'
+    shared = tmp_path / 'evidence' / relative
+    saved = json.loads(shared.read_bytes())
     assert [(row['seller_id'], row['value'], row['quote']) for row in saved['observations']] == [
         ('mgshopgra', 'Sponsored', 'Sponsored'),
     ]
+    observation, = saved['observations']
+    assert observation['observed_at'] == '2026-12-03T09:03:12-03:00'
+    assert observation['observed_product_url'] == AD_OFFER
+
+    def inspect_sync(command):
+        assert command[:4] == ['aws', 's3', 'sync', str(tmp_path)]
+        assert command[-1] == '--dryrun'
+        assert (tmp_path / 's3/column-evidence' / relative).read_bytes() == shared.read_bytes()
+        return 0
+
+    monkeypatch.setattr(step11_s3_sync.subprocess, 'call', inspect_sync)
+    step11_s3_sync._main(tmp_path)

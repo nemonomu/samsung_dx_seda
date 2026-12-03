@@ -4,8 +4,9 @@ import json
 import os
 import re
 import unicodedata
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from urllib.parse import parse_qs, urlsplit
 
 from .casas_bahia.sku_contract import casas_tv_sku_for_output
@@ -142,8 +143,7 @@ def _main(root):
         magalu_last_known_db=magalu_recovery_stats,
         casas_bahia_last_known_db=casas_recovery_stats,
     )
-    if _active_retailer() == "magalu":
-        publish_magalu_column_evidence(root, output_rows, now)
+    publish_listing_column_evidence(root, output_rows, now, _active_retailer())
     print(f"[seda] wrote {output} rows={len(output_rows)}")
 
 def _source_path(root):
@@ -711,14 +711,15 @@ def _item_from_url(url):
         return ""
     return parts[index + 1] if len(parts) > index + 1 else ""
 
-def publish_magalu_column_evidence(root, rows, now):
+def publish_listing_column_evidence(root, rows, now, retailer):
     folder = os.getenv('DX_COLUMN_EVIDENCE_DIR')
-    if not folder:
+    if not folder or retailer not in {'magalu', 'casas_bahia'}:
         return
     batch = _batch_id(now)
     day = now.date().isoformat()
     line = product_line()
-    target = Path(folder) / 'SEDA' / line / 'magalu' / day / (batch + '.json')
+    retailer_name = 'Magalu' if retailer == 'magalu' else 'Casas Bahia'
+    relative = Path('SEDA') / line / retailer.replace('_', '-') / day / (batch + '.json')
     try:
         path = root / 'main' / 'parsed' / 'main_occurrences.csv'
         manifest_path = root / 'main' / 'manifest.json'
@@ -732,37 +733,71 @@ def publish_magalu_column_evidence(root, rows, now):
                 or receipt.get('selection_sha256') != hashlib.sha256(selected.read_bytes()).hexdigest()):
             return
         stage_rows = list(csv.DictReader(captured.decode('utf-8-sig').splitlines(keepends=True)))
-        if (manifest.get('complete') is not True or manifest.get('retailers') != ['magalu']
+        if (manifest.get('complete') is not True or manifest.get('retailers') != [retailer]
                 or not manifest.get('output_path') or Path(manifest['output_path']).resolve() != path.resolve()
                 or manifest.get('rows') != len(stage_rows)
                 or max(path.stat().st_mtime_ns, manifest_path.stat().st_mtime_ns) > selected.stat().st_mtime_ns):
             return
-        observed_at = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat()
         sponsored = {}
+        seen = set()
         for row in stage_rows:
             label = str(row.get('sku_status') or '').strip()
             seller = str(row.get('seller_id') or '').strip()
             url = row.get('product_url')
-            if (row.get('retailer') == 'Magalu' and label.casefold() in {'sponsored', 'patrocinado'}
-                    and url and seller):
-                sponsored[product_identity(row)] = label, seller
+            key = product_identity(row)
+            if retailer == 'casas_bahia':
+                if key in seen:
+                    continue
+                seen.add(key)
+                label = row.get('column_source_quote') or ''
+            try:
+                observed_at = datetime.fromisoformat(row.get('column_observed_at') or '')
+            except ValueError:
+                continue
+            if (row.get('retailer') == retailer_name and label
+                    and url and observed_at.utcoffset() is not None
+                    and (retailer == 'casas_bahia' or (seller and label.casefold() in {'sponsored', 'patrocinado'}))):
+                sponsored.setdefault(key, (label, seller, observed_at.isoformat(), url))
         observations = []
         for row in rows:
             match = sponsored.get(product_identity(row))
-            if row.get('account_name') != 'Magalu' or not row.get('item') or not match:
+            if _canonical_retailer(row.get('account_name')) != retailer or not row.get('item') or not match:
                 continue
-            label, seller = match
-            if parse_qs(urlsplit(row['product_url']).query).get('seller_id') != [seller]:
+            label, seller, observed_at, observed_url = match
+            if retailer == 'magalu' and parse_qs(urlsplit(row['product_url']).query).get('seller_id') != [seller]:
+                continue
+            if retailer == 'casas_bahia' and (not row.get('main_rank') or row['product_url'] != observed_url):
                 continue
             observations.append({'stage': 'listing_before_selection', 'field': 'sku_status', 'value': 'Sponsored',
-                                 'quote': label, 'seller_id': seller, 'item': row['item'], 'product_url': row['product_url'],
-                                 'observed_at': observed_at, 'stage_sha256': stage_hash})
-        if observations and not target.exists():
-            target.parent.mkdir(parents=True, exist_ok=True)
-            temporary = target.with_suffix(f'.{os.getpid()}.tmp')
-            temporary.write_text(json.dumps({'country': 'SEDA', 'retailer': 'Magalu', 'product': line, 'batch_id': batch,
-                                              'data_date': day, 'observations': observations}, ensure_ascii=False), encoding='utf-8')
-            temporary.replace(target)
+                                 'quote': label, 'item': row['item'], 'product_url': row['product_url'],
+                                 **({'seller_id': seller} if retailer == 'magalu' else {}),
+                                 'observed_at': observed_at, 'stage_sha256': stage_hash,
+                                 'observed_product_url': observed_url})
+        if not observations:
+            return
+        payload = json.dumps({'country': 'SEDA', 'retailer': retailer_name, 'product': line, 'batch_id': batch,
+                              'data_date': day, 'observations': observations}, ensure_ascii=False).encode('utf-8')
+        targets = [Path(folder) / relative]
+        if os.getenv('SEDA_S3_DEST', '').strip():
+            targets.append(root / 's3' / 'column-evidence' / relative)
+        for target in targets:
+            temporary = None
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with NamedTemporaryFile(dir=target.parent, delete=False) as pending:
+                    temporary = Path(pending.name)
+                    pending.write(payload)
+                try:
+                    os.link(temporary, target)
+                except FileExistsError:
+                    if target.read_bytes() != payload:
+                        target.with_suffix('.invalid').touch(exist_ok=True)
+                        print('[seda] column evidence invalidated after batch replacement')
+            except OSError as exc:
+                print(f'[seda] column evidence unavailable: {type(exc).__name__}')
+            finally:
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)
     except (KeyError, OSError, TypeError, ValueError, csv.Error) as exc:
         print(f'[seda] column evidence unavailable: {type(exc).__name__}')
 

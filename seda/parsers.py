@@ -872,6 +872,7 @@ def _casas_bahia_ssr_product_row(product, base_url, source_url, run_id, rank):
         "final_sku_price": "" if price_pending else format_brl(current_price),
         "savings": "" if price_pending else _casas_bahia_savings_text(price, discount_rate),
         "sku_status": sku_status,
+        **_casas_bahia_sponsorship_quote(product),
         "discount_type": _casas_bahia_ssr_discount_text({} if price_pending else price, flags, seals),
         "delivery_availability": "",
         "pick_up_availability": _casas_bahia_availability_pickup_text({} if price_pending else price) or _casas_bahia_pickup_text(flags),
@@ -991,6 +992,16 @@ def _casas_bahia_sku_status(product):
     tag = clean_text(product.get("tagName"))
     return "Sponsored" if re.search(r"patrocinado|sponsored", tag, re.I) else ""
 
+def _casas_bahia_sponsorship_quote(product):
+    if not os.getenv("DX_COLUMN_EVIDENCE_DIR"):
+        return {}
+    if product.get("isSponsored") is True:
+        return {"column_source_quote": '{"isSponsored":true}'}
+    tag = clean_text(product.get("tagName"))
+    if tag.lower() in {"patrocinado", "sponsored"}:
+        return {"column_source_quote": tag}
+    return {}
+
 def _casas_bahia_product_row(product, base_url, source_url, run_id, rank):
     product = _casas_bahia_guard_listing_quote(product, base_url)
     url_first = product.get("_casas_listing_url_first") is True
@@ -1016,6 +1027,7 @@ def _casas_bahia_product_row(product, base_url, source_url, run_id, rank):
         "final_sku_price": "" if price_pending else format_brl(_casas_bahia_scalar_listing_price(product.get("price")) if url_first else product.get("price")),
         "savings": "" if price_pending else _baixou_text(discount_rate),
         "sku_status": _casas_bahia_sku_status(product),
+        **_casas_bahia_sponsorship_quote(product),
         "discount_type": _casas_bahia_discount_text(product, flags, stamp),
         "delivery_availability": "",
         "pick_up_availability": _casas_bahia_pickup_text(flags),
