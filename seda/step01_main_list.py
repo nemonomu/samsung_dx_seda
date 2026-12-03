@@ -51,6 +51,9 @@ def unique_target(run_id=None):
     raw = os.getenv(f"{prefix}_UNIQUE_TARGET", os.getenv("SEDA_UNIQUE_TARGET", "")).strip()
     if raw:
         return int(raw)
+    if os.getenv("SEDA_ACTIVE_RETAILER", "").strip().lower() == "magalu":
+        target_var = "SEDA_BSR_TARGET_SIZE" if is_bsr else "SEDA_TARGET_SIZE"
+        return int(os.getenv(target_var, "100" if is_bsr else "300"))
     return 0
 
 
@@ -847,6 +850,12 @@ def _main_once():
         "listing_stats": listing_stats,
         **threshold,
     }
+    if magalu_fail_closed:
+        magalu_count = len(retailer_unique_seen["magalu"])
+        manifest["unique_count"] = magalu_count
+        manifest["unique_target_met"] = magalu_count >= target if target else None
+        if target and magalu_count < target:
+            print(f"[seda] {run_id} Magalu unique target short: {magalu_count}/{target}", flush=True)
     if "casas_bahia" in selected_retailers():
         from .casas_bahia.listing_modes import MODES, selected_mode
 

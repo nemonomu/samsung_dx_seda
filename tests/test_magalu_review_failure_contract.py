@@ -1,3 +1,4 @@
+import json
 import os
 import unittest
 from datetime import datetime
@@ -58,6 +59,27 @@ class MagaluReviewFailureContractTests(unittest.TestCase):
             return_value=result,
         ):
             return _merge_magalu_reviews(row, row["product_url"])
+
+    def test_known_short_html_reviews_are_completed_when_graphql_has_more(self):
+        row = _row(count_of_reviews="6")
+        row["detailed_review_content"] = json.dumps(["Bom", "Entrega rápida"])
+        reviews = ["Bom", "Entrega rápida", "Ótimo", "Silencioso", "Boa imagem", "Recomendo"]
+        result = {**_failure(), "success": True, "trace": [],
+                  "general": {"commentCount": 6}, "reviews": reviews}
+        with patch.dict(os.environ):
+            os.environ.pop("SEDA_MAGALU_REVIEW_GRAPHQL_AFTER_HTML", None)
+            self._merge(row, result)
+        self.assertEqual(json.loads(row["detailed_review_content"]), reviews)
+
+    def test_shorter_graphql_result_does_not_replace_html_reviews(self):
+        row = _row(count_of_reviews="6")
+        existing = ["Bom", "Entrega rápida"]
+        row["detailed_review_content"] = json.dumps(existing)
+        result = {**_failure(), "success": True, "trace": [],
+                  "general": {"commentCount": 6}, "reviews": ["Bom"]}
+        with patch.dict(os.environ, {"SEDA_MAGALU_REVIEW_GRAPHQL_AFTER_HTML": "1"}):
+            self._merge(row, result)
+        self.assertEqual(json.loads(row["detailed_review_content"]), existing)
 
     def test_proven_failure_keeps_blank_count_blank_at_final_output(self):
         for product_line in ("TV", "REF"):

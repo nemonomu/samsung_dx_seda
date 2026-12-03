@@ -762,7 +762,18 @@ def _merge_magalu_reviews(row, product_url, trace_rows=None, row_index=""):
             detail=f"already_has_reviews:{existing_review_count}",
         )
         return None
-    if existing_review_count and os.getenv("SEDA_MAGALU_REVIEW_GRAPHQL_AFTER_HTML", "0").lower() not in {"1", "true", "yes", "y"}:
+    try:
+        review_count = int(float(str(row.get("count_of_reviews") or "").replace(".", "").replace(",", ".")))
+    except (ValueError, OverflowError):
+        review_count = -1
+    limit = min(review_limit, review_count) if review_count >= 0 else review_limit
+    if limit <= 0:
+        return None
+    after_html = os.getenv("SEDA_MAGALU_REVIEW_GRAPHQL_AFTER_HTML")
+    recover_short_reviews = review_count > existing_review_count
+    if after_html is not None:
+        recover_short_reviews = after_html.lower() in {"1", "true", "yes", "y"}
+    if existing_review_count and not recover_short_reviews:
         row["parse_status"] = _append_token(row.get("parse_status", ""), f"reviews_html_{existing_review_count}")
         _record_subcall(
             trace_rows,
@@ -775,7 +786,7 @@ def _merge_magalu_reviews(row, product_url, trace_rows=None, row_index=""):
             detail=f"existing_review_count:{existing_review_count}",
         )
         return None
-    if os.getenv("SEDA_MAGALU_SKIP_REVIEW_WITHOUT_RATING", "1").lower() not in {"0", "false", "no", "n"}:
+    if review_count <= 0 and os.getenv("SEDA_MAGALU_SKIP_REVIEW_WITHOUT_RATING", "1").lower() not in {"0", "false", "no", "n"}:
         if not row.get("star_rating") and not row.get("count_of_star_ratings"):
             row["parse_status"] = _append_token(row.get("parse_status", ""), "reviews_skipped_no_rating")
             _record_subcall(trace_rows, row, row_index, product_url, "review_graphql", success=False, error="skipped_no_rating")
@@ -783,15 +794,6 @@ def _merge_magalu_reviews(row, product_url, trace_rows=None, row_index=""):
 
     from .magalu.review_api import fetch_product_rating
 
-    limit = int(os.getenv("SEDA_MAGALU_REVIEW_LIMIT", "20"))
-    try:
-        review_count = int(float(str(row.get("count_of_reviews") or "").replace(".", "").replace(",", ".")))
-    except ValueError:
-        review_count = -1
-    if review_count >= 0:
-        limit = min(limit, review_count)
-    if limit <= 0:
-        return None
     result = fetch_product_rating(sku_from_url(product_url) or row.get("sku"), limit=limit, context_url=product_url)
     _record_result_trace(trace_rows, row, row_index, product_url, "review_graphql", result, detail=f"limit:{limit}")
     failure_reason = _magalu_review_graphql_failure_reason(result)
@@ -801,7 +803,7 @@ def _merge_magalu_reviews(row, product_url, trace_rows=None, row_index=""):
             f"reviews_graphql_failed:{failure_reason}",
         )
     reviews = result.get("reviews") or []
-    if reviews:
+    if len(reviews) > existing_review_count:
         row["detailed_review_content"] = compact_json(reviews)
         row["fetch_method"] = _append_token(row.get("fetch_method", ""), result.get("method", "graphql_product_rating"))
         row["parse_status"] = _append_token(row.get("parse_status", ""), f"reviews_{len(reviews)}")

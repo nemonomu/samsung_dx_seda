@@ -7,7 +7,12 @@ from datetime import datetime
 from html.parser import HTMLParser
 from urllib.parse import parse_qs, urljoin, urlparse
 
-from .step00_config import DEFAULT_COUNTRY, normalized_product_url, product_line
+from .step00_config import (
+    DEFAULT_COUNTRY,
+    MAGALU_SPONSORED_QUERY,
+    normalized_product_url,
+    product_line,
+)
 from .common.field_rules import (
     canonicalize_ref_refrigerator_type,
     is_screen_size_value,
@@ -543,7 +548,7 @@ def parse_listing(html_text, retailer, base_url, source_url, run_id="main"):
                 return next_rows
 
     rows = []
-    seen = set()
+    seen = {}
     if BeautifulSoup:
         soup = BeautifulSoup(html_text, "html.parser")
         anchors = soup.select("a[href]")
@@ -553,6 +558,9 @@ def parse_listing(html_text, retailer, base_url, source_url, run_id="main"):
             if not _looks_like_product_url(url, retailer):
                 continue
             text = clean_text(anchor.get("aria-label") or anchor.get_text(" "))
+            magalu_card = retailer == "Magalu" and anchor.get("data-testid") == "product-card-link"
+            if magalu_card:
+                text = clean_text(anchor.get_text(" ")) or text
             if len(text) < 12:
                 parent = anchor
                 for _ in range(3):
@@ -562,15 +570,34 @@ def parse_listing(html_text, retailer, base_url, source_url, run_id="main"):
                     text = clean_text(parent.get_text(" "))
                     if BRL_RE.search(text):
                         break
-            key = sku_from_url(url) or url
+            key = normalized_product_url(url) if retailer == "Magalu" else (sku_from_url(url) or url)
             if key in seen:
+                if retailer == "Magalu" and _magalu_card_is_sponsored(text, url):
+                    seen[key]["sku_status"] = "Sponsored"
                 continue
-            seen.add(key)
-            rows.append(_listing_row(retailer, text, url, source_url, run_id, len(rows) + 1))
+            row = _listing_row(retailer, text, url, source_url, run_id, len(rows) + 1)
+            if magalu_card:
+                _apply_magalu_html_card_fields(anchor, row)
+            seen[key] = row
+            rows.append(row)
 
     if not rows:
         rows.extend(_parse_listing_from_jsonld(html_text, retailer, base_url, source_url, run_id))
     return rows
+
+def _apply_magalu_html_card_fields(card, row):
+    title = card.select_one('[data-testid="product-card-title"]')
+    if title:
+        row["retailer_sku_name"] = clean_text(title.get_text(" ")) or row["retailer_sku_name"]
+    final = card.select_one('[data-testid="product-card-price-final"]')
+    if final:
+        # Installment and coupon amounts appear outside the selling price.
+        price = BRL_RE.search(clean_text(final.get_text(" ")))
+        original = card.select_one('[data-testid="price-original"]')
+        was = BRL_RE.search(clean_text(original.get_text(" "))) if original else None
+        row["final_sku_price"] = price.group() if price else ""
+        row["original_sku_price"] = was.group() if was else ""
+
 
 def _parse_magalu_next_listing(html_text, base_url, source_url, run_id):
     data = extract_next_data(html_text)
@@ -1324,16 +1351,28 @@ def _magalu_savings(price):
     return f"{number:g}%"
 
 def magalu_sku_status(product):
-    ads = product.get("ads") if isinstance(product, dict) else {}
+    if not isinstance(product, dict):
+        return ""
+    ads = product.get("ads")
     ads = ads if isinstance(ads, dict) else {}
     label = clean_text(ads.get("label"))
-    if ads.get("sponsored") is True:
-        return label or "Patrocinado"
-    if re.search(r"patrocinado|sponsored", label, re.I):
-        return label
-    if product.get("adsSellerId"):
-        return "Patrocinado"
+    if (
+        ads.get("sponsored") is True
+        or product.get("adsSellerId")
+        or _magalu_card_is_sponsored(label, product.get("path") or "")
+        or _magalu_card_is_sponsored("", product.get("url") or "")
+    ):
+        return "Sponsored"
     return ""
+
+
+def _magalu_card_is_sponsored(text, url):
+    key, marker = MAGALU_SPONSORED_QUERY
+    return bool(
+        re.search(r"\b(?:patrocinado|sponsored)\b", text, re.I)
+        or marker in parse_qs(urlparse(url).query).get(key, [])
+    )
+
 
 def magalu_discount_text(tags, price=None):
     values = []
@@ -1457,7 +1496,10 @@ def _listing_row(retailer, text, url, source_url, run_id, rank):
         "original_sku_price": original,
         "final_sku_price": final,
         "savings": _savings_from_text(text),
-        "sku_status": "Sponsored" if re.search(r"patrocinado|sponsored", text, re.I) else "",
+        "sku_status": "Sponsored" if (
+            _magalu_card_is_sponsored(text, url) if retailer == "Magalu"
+            else re.search(r"patrocinado|sponsored", text, re.I)
+        ) else "",
         "discount_type": _discount_text(text) if retailer != "Magalu" else _coupon_text_from_text(text),
         "sku": listing_sku,
         "screen_size": screen_size_from_text(text),

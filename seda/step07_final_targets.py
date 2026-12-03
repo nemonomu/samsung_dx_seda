@@ -1,4 +1,7 @@
-from .step00_config import OUTPUT_COLUMNS, normalized_product_url, product_identity, read_csv, run_root, write_csv
+from .step00_config import (
+    OUTPUT_COLUMNS, keep_magalu_listing_sponsorship, normalized_product_url, product_identity,
+    read_csv, run_root, write_csv,
+)
 
 
 def _key(row):
@@ -24,22 +27,26 @@ def main():
             bsr_by_key.setdefault(key, row.get("bsr_rank", ""))
 
     final_rows = []
-    seen = set()
+    seen = {}
     for row in targets:
         row_key = _key(row)
         if row_key in seen:
+            keep_magalu_listing_sponsorship(seen[row_key], row)
             continue
         row["bsr_rank"] = row.get("bsr_rank") or bsr_by_key.get(_rank_key(row), "")
-        seen.add(row_key)
+        seen[row_key] = row
         final_rows.append(row)
 
     for row in bsr_occurrences:
         row_key = _key(row)
-        if row_key in seen or row_key not in bsr_rank_keys:
+        if row_key not in bsr_rank_keys:
+            continue
+        if row_key in seen:
+            keep_magalu_listing_sponsorship(seen[row_key], row)
             continue
         row["main_rank"] = ""
         row["bsr_rank"] = bsr_by_key.get(_rank_key(row), row.get("bsr_rank", ""))
-        seen.add(row_key)
+        seen[row_key] = row
         final_rows.append(row)
 
     output = root / "output" / "seda_final_targets.csv"

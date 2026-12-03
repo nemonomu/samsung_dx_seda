@@ -1,6 +1,8 @@
 import os
 
-from .step00_config import OUTPUT_COLUMNS, product_identity, read_csv, run_root, write_csv
+from .step00_config import (
+    OUTPUT_COLUMNS, keep_magalu_listing_sponsorship, product_identity, read_csv, run_root, write_csv,
+)
 
 
 def main():
@@ -9,16 +11,17 @@ def main():
     source = root / "main" / "parsed" / "main_occurrences.csv"
     rows = read_csv(source)
     selected = []
-    seen = set()
+    seen = {}
     for row in rows:
         key = product_identity(row)
         if key in seen:
+            keep_magalu_listing_sponsorship(seen[key], row)
             continue
-        seen.add(key)
+        if selected and len(selected) >= target_size:
+            continue
+        seen[key] = row
         row["main_rank"] = len(selected) + 1
         selected.append(row)
-        if len(selected) >= target_size:
-            break
     output = root / "output" / "seda_main_targets.csv"
     write_csv(output, selected, columns=OUTPUT_COLUMNS)
     print(f"[seda] wrote {output} rows={len(selected)} source_rows={len(rows)} target_size={target_size}")

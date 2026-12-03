@@ -16,6 +16,7 @@ DEFAULT_PRODUCT_LINE = "TV"
 DEFAULT_COUNTRY = "SEDA"
 DEFAULT_POSTAL_CODE = "01010-010"
 DEFAULT_OUTPUT_TABLE = "tv_retail_com_seda"
+MAGALU_SPONSORED_QUERY = ("ads", "patrocinado")
 MAGALU_URLS_BY_PRODUCT_LINE = {
     "TV": {
         "main": "https://www.magazineluiza.com.br/busca/tv/",
@@ -359,6 +360,8 @@ def normalized_product_url(url):
         for key, value in parse_qsl(parsed.query, keep_blank_values=True)
         if not key.lower().startswith("utm_")
     ]
+    if parsed.hostname in {"magazineluiza.com.br", "www.magazineluiza.com.br"}:
+        query = [pair for pair in query if pair != MAGALU_SPONSORED_QUERY]
     path = parsed.path.rstrip("/")
     return urlunsplit((parsed.scheme.lower(), parsed.netloc.lower(), path, urlencode(query), ""))
 
@@ -369,6 +372,14 @@ def product_identity(row):
         return ("url", url)
     retailer = str(row.get("retailer") or row.get("account_name") or "").strip().lower()
     return (retailer, row.get("sku", ""))
+
+
+def keep_magalu_listing_sponsorship(selected, occurrence):
+    if (
+        occurrence.get("retailer") == "Magalu"
+        and str(occurrence.get("sku_status") or "").casefold() in {"sponsored", "patrocinado"}
+    ):
+        selected["sku_status"] = "Sponsored"
 
 
 def write_json(path, value):
