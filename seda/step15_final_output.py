@@ -1,10 +1,12 @@
 import csv
+import hashlib
 import json
 import os
 import re
 import unicodedata
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 from .casas_bahia.sku_contract import casas_tv_sku_for_output
 from .casas_bahia.ldy_sku_contract import (
@@ -38,6 +40,7 @@ from .step00_config import (
     OUTPUT_COLUMNS,
     csv_header_contract_error,
     csv_rows_contract_error,
+    product_identity,
     product_line,
     read_csv,
     run_root,
@@ -139,6 +142,8 @@ def _main(root):
         magalu_last_known_db=magalu_recovery_stats,
         casas_bahia_last_known_db=casas_recovery_stats,
     )
+    if _active_retailer() == "magalu":
+        publish_magalu_column_evidence(root, output_rows, now)
     print(f"[seda] wrote {output} rows={len(output_rows)}")
 
 def _source_path(root):
@@ -705,6 +710,62 @@ def _item_from_url(url):
     except ValueError:
         return ""
     return parts[index + 1] if len(parts) > index + 1 else ""
+
+def publish_magalu_column_evidence(root, rows, now):
+    folder = os.getenv('DX_COLUMN_EVIDENCE_DIR')
+    if not folder:
+        return
+    batch = _batch_id(now)
+    day = now.date().isoformat()
+    line = product_line()
+    target = Path(folder) / 'SEDA' / line / 'magalu' / day / (batch + '.json')
+    try:
+        path = root / 'main' / 'parsed' / 'main_occurrences.csv'
+        manifest_path = root / 'main' / 'manifest.json'
+        manifest = json.loads(manifest_path.read_bytes())
+        selected = root / 'output' / 'seda_main_targets.csv'
+        receipt = json.loads(selected.with_suffix('.column-source.json').read_bytes())
+        captured = path.read_bytes()
+        stage_hash = hashlib.sha256(captured).hexdigest()
+        if (not isinstance(manifest, dict) or not isinstance(receipt, dict)
+                or receipt.get('input_sha256') != stage_hash
+                or receipt.get('selection_sha256') != hashlib.sha256(selected.read_bytes()).hexdigest()):
+            return
+        stage_rows = list(csv.DictReader(captured.decode('utf-8-sig').splitlines(keepends=True)))
+        if (manifest.get('complete') is not True or manifest.get('retailers') != ['magalu']
+                or not manifest.get('output_path') or Path(manifest['output_path']).resolve() != path.resolve()
+                or manifest.get('rows') != len(stage_rows)
+                or max(path.stat().st_mtime_ns, manifest_path.stat().st_mtime_ns) > selected.stat().st_mtime_ns):
+            return
+        observed_at = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat()
+        sponsored = {}
+        for row in stage_rows:
+            label = str(row.get('sku_status') or '').strip()
+            seller = str(row.get('seller_id') or '').strip()
+            url = row.get('product_url')
+            if (row.get('retailer') == 'Magalu' and label.casefold() in {'sponsored', 'patrocinado'}
+                    and url and seller):
+                sponsored[product_identity(row)] = label, seller
+        observations = []
+        for row in rows:
+            match = sponsored.get(product_identity(row))
+            if row.get('account_name') != 'Magalu' or not row.get('item') or not match:
+                continue
+            label, seller = match
+            if parse_qs(urlsplit(row['product_url']).query).get('seller_id') != [seller]:
+                continue
+            observations.append({'stage': 'listing_before_selection', 'field': 'sku_status', 'value': 'Sponsored',
+                                 'quote': label, 'seller_id': seller, 'item': row['item'], 'product_url': row['product_url'],
+                                 'observed_at': observed_at, 'stage_sha256': stage_hash})
+        if observations and not target.exists():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            temporary = target.with_suffix(f'.{os.getpid()}.tmp')
+            temporary.write_text(json.dumps({'country': 'SEDA', 'retailer': 'Magalu', 'product': line, 'batch_id': batch,
+                                              'data_date': day, 'observations': observations}, ensure_ascii=False), encoding='utf-8')
+            temporary.replace(target)
+    except (KeyError, OSError, TypeError, ValueError, csv.Error) as exc:
+        print(f'[seda] column evidence unavailable: {type(exc).__name__}')
+
 
 def _write_manifest(
     root,

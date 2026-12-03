@@ -90,3 +90,31 @@ def test_magalu_listing_defaults_to_the_same_unique_targets_as_ranking(monkeypat
 
     monkeypatch.setenv("SEDA_MAIN_UNIQUE_TARGET", "0")
     assert step01_main_list.unique_target("main") == 0
+
+
+
+def test_magalu_column_evidence_preserves_source_sponsorship_per_batch(tmp_path, monkeypatch):
+    from datetime import datetime
+    import json
+    from seda import step15_final_output
+
+    monkeypatch.setenv('SEDA_RUN_ROOT', str(tmp_path))
+    monkeypatch.setenv('SEDA_PRODUCT_LINE', 'REF')
+    monkeypatch.setenv('DX_COLUMN_EVIDENCE_DIR', str(tmp_path / 'evidence'))
+    path = tmp_path / 'main/parsed/main_occurrences.csv'
+    config.write_csv(path, [
+        {'retailer': 'Magalu', 'product_url': OFFER, 'seller_id': 'mgshopgra'},
+        {'retailer': 'Magalu', 'product_url': AD_OFFER, 'seller_id': 'mgshopgra', 'sku_status': 'Patrocinado'},
+    ])
+    (tmp_path / 'main/manifest.json').write_text(json.dumps({'complete': True, 'retailers': ['magalu'],
+                                                          'output_path': str(path), 'rows': 2}), encoding='utf-8')
+    step02_main_targets.main()
+    now = datetime(2026, 12, 3, 13, 15, 16)
+    step15_final_output.publish_magalu_column_evidence(tmp_path, [
+        {'item': 'ad096c0587', 'account_name': 'Magalu', 'product_url': OFFER, 'sku_status': ''},
+        {'item': 'ad096c0587', 'account_name': 'Magalu', 'product_url': OFFER.replace('mgshopgra', 'other')},
+    ], now)
+    saved = json.loads((tmp_path / 'evidence/SEDA/REF/magalu/2026-12-03/m_20261203_131516.json').read_bytes())
+    assert [(row['seller_id'], row['value'], row['quote']) for row in saved['observations']] == [
+        ('mgshopgra', 'Sponsored', 'Sponsored'),
+    ]
