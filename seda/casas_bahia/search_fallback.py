@@ -119,16 +119,42 @@ class SearchSession:
             return raw
         raw = _wait(capture, bool, 25)
         self.observe_status()
-        return dict(admit(raw, url, self.page_ids), status_code=self.status_code)
+        prices = self.listing_prices(raw)
+        return dict(admit(raw, url, self.page_ids, prices), status_code=self.status_code)
+
+    def listing_prices(self, raw):
+        from seda.parsers import extract_next_data
+        from . import browser_api, price_api
+
+        try:
+            products = extract_next_data(raw)['props']['pageProps']['initialState']['search']['results']['products']
+            items = [dict(p, sku=p.get('idSku')) for p in products if isinstance(p, dict)]
+            product_items, sku_items = price_api._price_items(items)
+            if not product_items and not sku_items:
+                return []
+            headers = {k: v for k, v in price_api._headers().items()
+                       if k in {'accept', 'content-type', 'x-origem', 'xaplication', 'apikey'}}
+            headers['content-type'] = 'application/json'
+            self.pace()
+            driver = self.browser.driver
+            result, data = browser_api._browser_fetch(
+                driver, price_api.PRICE_URL, dict(price_api._params(), IdRegiao='126000'),
+                'POST', headers, {'produtos': product_items, 'skus': sku_items}, 25,
+                browser_api._frame(driver))
+            if result.get('status_code') == 200 and not result.get('error') and isinstance(data, dict) and isinstance(data.get('Ofertas'), list):
+                return [data]
+        except Exception:
+            pass
+        print('[seda] casas mode=3 search listing price unavailable; retaining price recovery', flush=True)
+        return []
 
 
-def admit(raw, url, page_ids):
+def admit(raw, url, page_ids, price_payloads=None):
     """Keep existing identity and price admission on every backup response."""
     requested = browser_listing._request_identity(url)
     document._validate_document(raw, requested)
     prepared = ProbeBrowserSession()._prepare_document(raw)
-    # SSR without identified price offers is a target list, not a price quote.
-    html, ids, count = mode3_prices.enrich(prepared, url, [])
+    html, ids, count = mode3_prices.enrich(prepared, url, price_payloads or [])
     previous = page_ids.setdefault((requested[0], requested[2]), {})
     if any(page != requested[1] and set(old) == set(ids) for page, old in previous.items()):
         raise browser_listing.EvidenceError('earlier_page_repeated_for_other_page')

@@ -57,6 +57,34 @@ def test_backup_rejects_wrong_page_and_repeated_page():
         search_fallback.admit(_listing_html(page=2), TV_URL.replace('page=1','page=2'), pages)
 
 
+@pytest.mark.parametrize('status,sku,expected', [(200, 201, True), (200, 202, False), (403, 201, False)])
+def test_search_listing_prices_use_matching_offer_or_keep_recovery(monkeypatch, status, sku, expected):
+    from seda.parsers import parse_listing
+    from seda.casas_bahia import price_api
+    session = search_fallback.SearchSession()
+    driver = Mock()
+    driver.current_url = TV_URL
+    driver.page_source = _listing_html()
+    session.browser = SimpleNamespace(driver=driver)
+    session.prepare = lambda: None
+    session.pace = lambda: None
+    session.observe_status = lambda: None
+    monkeypatch.setattr(browser_api, '_frame', lambda _: {})
+    monkeypatch.setattr(price_api, '_headers', lambda: {})
+    monkeypatch.setattr(price_api, '_params', lambda: {})
+    payload = {'Ofertas': [{'PrecoVenda': {'IdProduto': 101, 'IdSku': sku,
+                                            'IdLojista': 10037, 'Preco': 1500}}]}
+    fetch = Mock(return_value=({'status_code': status}, payload))
+    monkeypatch.setattr(browser_api, '_browser_fetch', fetch)
+    result = session.listing(TV_URL)
+    rows = parse_listing(result['text'], 'Casas Bahia', 'https://www.casasbahia.com.br', TV_URL)
+    assert result['success'] and len(rows) == 1
+    assert bool(rows[0].get('final_sku_price')) == expected
+    assert mode3_prices.pending(rows[0]) != expected
+    assert fetch.call_count == 1
+    assert fetch.call_args.args[5]['produtos'] == [{'idProduto': 101}]
+
+
 @pytest.mark.parametrize('winner', ['api','search','zenrows',None])
 def test_price_actual_backfill_order_and_final_output(monkeypatch, winner):
     calls = []
