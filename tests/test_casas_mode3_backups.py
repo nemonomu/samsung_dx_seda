@@ -84,6 +84,47 @@ def test_zenrows_listing_price_through_mode3_backup(monkeypatch, status, sku, ex
     assert request.call_args.args[1]['produtos'] == [{'idProduto': 101}]
 
 
+@pytest.mark.parametrize('line,title', [
+    ('TV', 'Smart TV Samsung 43 polegadas'),
+    ('REF', 'Geladeira Samsung Frost Free 400 litros'),
+    ('LDY', 'Maquina de Lavar Samsung 14kg'),
+])
+@pytest.mark.parametrize('kind', ['main', 'bsr'])
+@pytest.mark.parametrize('status,sku,expected', [(True, 201, True), (True, 202, False), (False, 201, False)])
+def test_zenrows_listing_prices_each_product_line(monkeypatch, line, title, kind, status, sku, expected):
+    import html
+    import json
+    from seda.parsers import extract_next_data, parse_listing
+    from seda.step00_config import CASAS_BAHIA_URLS_BY_PRODUCT_LINE
+    from seda.casas_bahia import price_api
+    monkeypatch.setenv('SEDA_PRODUCT_LINE', line)
+    url = CASAS_BAHIA_URLS_BY_PRODUCT_LINE[line][kind]
+    payload = extract_next_data(_listing_html())
+    search = payload['props']['pageProps']['initialState']['search']
+    product = search['results']['products'][0]
+    product['name'] = product['title'] = title
+    if kind == 'bsr':
+        search['query']['sortby'] = 'maisvendidos'
+    raw = '<script id="__NEXT_DATA__" type="application/json">' + html.escape(json.dumps(payload)) + '</script>'
+    monkeypatch.setattr(browser_api, 'fetch_listing', lambda *a, **k: _blocked_result())
+    monkeypatch.setattr(search_fallback, 'SearchSession', lambda: SimpleNamespace(
+        listing=Mock(side_effect=RuntimeError), pace=lambda: None, page_ids={}))
+    monkeypatch.setattr(search_fallback, 'pace', lambda: None)
+    monkeypatch.setattr(price_api, '_headers', lambda: {})
+    monkeypatch.setattr(price_api, '_params', lambda: {})
+    monkeypatch.setattr(zenrows_client, 'request_url', lambda *a, **k: SimpleNamespace(
+        success=True, status_code=200, text=raw, error=''))
+    offer = {'Ofertas': [{'PrecoVenda': {'IdProduto': 101, 'IdSku': sku, 'IdLojista': 10037, 'Preco': 1500}}]}
+    request = Mock(return_value=SimpleNamespace(success=status, text=json.dumps(offer)))
+    monkeypatch.setattr(zenrows_client, 'request_json', request)
+    result = listing_modes.fetch_listing(url, mode='3')
+    assert result['success'] and result['method'] == 'zenrows_listing'
+    rows = parse_listing(result['text'], 'Casas Bahia', 'https://www.casasbahia.com.br', url)
+    assert len(rows) == 1 and bool(rows[0]['final_sku_price']) == expected
+    assert mode3_prices.pending(rows[0]) != expected
+    assert request.call_count == 1
+
+
 @pytest.mark.parametrize('status,sku,expected', [(200, 201, True), (200, 202, False), (403, 201, False)])
 def test_search_listing_prices_use_matching_offer_or_keep_recovery(monkeypatch, status, sku, expected):
     from seda.parsers import parse_listing
