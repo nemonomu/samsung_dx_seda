@@ -1,8 +1,10 @@
 import csv
+import json
 import os
 from collections import Counter
 from pathlib import Path
 
+from .common.collection_receipt import load_evidence
 from .detail_publish import detail_consumer_guard
 from .step00_config import csv_rows_contract_error, db_connect, output_table, product_line, read_csv, run_root, write_json
 from .step15_final_output import _active_retailer, _validate_source_context, final_output_columns
@@ -59,6 +61,23 @@ def _main(root):
                 execute_values(cur, sql, values)
                 inserted = len(values)
     output = root / "db" / "manifest_db_load.json"
+    receipt = {}
+    receipt_id = os.getenv('SEDA_COLLECTION_RECEIPT_ID')
+    if receipt_id:
+        csv_output = Path(csv_path)
+        final_manifest = Path(os.getenv('SEDA_FINAL_MANIFEST_JSON')
+                              or csv_output.with_name(f'{csv_output.stem}.manifest.json'))
+        empty_clock = None
+        if not rows:
+            try:
+                final = json.loads(final_manifest.read_text(encoding='utf-8'))
+                if final.get('rows') == 0 and Path(final['output']).resolve() == csv_output.resolve():
+                    empty_clock = final.get('crawl_strdatetime')
+            except (OSError, TypeError, ValueError, KeyError):
+                pass
+        receipt = dict(receipt_id=receipt_id, collection_evidence=load_evidence(
+            rows, table, product_line(), inserted, _active_retailer(), empty_clock,
+        ))
     write_json(
         output,
         {
@@ -68,6 +87,7 @@ def _main(root):
             "inserted": inserted,
             "deleted": deleted,
             "mode": mode,
+            **receipt,
         },
     )
     print(f"[seda] loaded table={table} rows={inserted} mode={mode} deleted={deleted}")

@@ -4,6 +4,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from seda.common.collection_receipt import collection_receipt
 from seda.common.retailer_runner import _log_line, configure_retailer, run_module, step_env
 from seda.common.telegram_alerts import watch_collection_step
 from seda.detail_publish import assert_detail_publish_complete
@@ -285,13 +286,22 @@ def run_retailer_orchestrator(retailer_key, package_name, description):
             log=lambda message: _log_line(message, log_file),
         )
 
+    from seda.step15_final_output import _run_datetime
+
+    monitor = ((args.all or args.resume or args.from_step)
+               and not args.dry_run and any(step.name == 'db_load' for step in chosen))
+    with collection_receipt(retailer_key, product, _run_datetime, monitor) as (receipt_id, result):
+        _run_selected(retailer_key, package_name, chosen, watch, args.dry_run, receipt_id, result)
+
+
+def _run_selected(retailer_key, package_name, chosen, watch, dry_run, receipt_id, result):
     for group, shared_listing in _execution_groups(retailer_key, package_name, chosen):
         if shared_listing:
             with watch("shared_listing"):
                 code = run_module(
                     "seda.casas_bahia.listing_worker",
                     env=step_env(retailer_key, group[0].env),
-                    dry_run=args.dry_run,
+                    dry_run=dry_run,
                     args=[step.module for step in group],
                 )
                 if code:
@@ -299,11 +309,17 @@ def run_retailer_orchestrator(retailer_key, package_name, description):
             continue
         for step in group:
             with watch(step.name):
-                if _requires_detail_completion(step) and not args.dry_run:
+                if _requires_detail_completion(step) and not dry_run:
                     assert_detail_publish_complete(run_root())
-                code = run_module(step.module, env=step_env(retailer_key, step.env), dry_run=args.dry_run)
+                env = dict(step_env(retailer_key, step.env))
+                env['SEDA_COLLECTION_RECEIPT_ID'] = receipt_id or ''
+                code = run_module(step.module, env=env, dry_run=dry_run)
                 if code:
                     raise SystemExit(code)
+                if receipt_id and step.name == 'db_load':
+                    manifest = _read_json(run_root() / 'db' / 'manifest_db_load.json')
+                    if manifest.get('success') is True and manifest.get('receipt_id') == receipt_id:
+                        result.update(manifest.get('collection_evidence') or {})
 
 
 def _configure_combined_db_mode():
