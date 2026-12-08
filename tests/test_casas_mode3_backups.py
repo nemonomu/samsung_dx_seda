@@ -65,7 +65,7 @@ def test_search_listing_prices_use_matching_offer_or_keep_recovery(monkeypatch, 
     driver = Mock()
     driver.current_url = TV_URL
     driver.page_source = _listing_html()
-    session.browser = SimpleNamespace(driver=driver)
+    session.browser = SimpleNamespace(driver=driver, _prepare_document=lambda raw: raw)
     session.prepare = lambda: None
     session.pace = lambda: None
     session.observe_status = lambda: None
@@ -83,6 +83,33 @@ def test_search_listing_prices_use_matching_offer_or_keep_recovery(monkeypatch, 
     assert mode3_prices.pending(rows[0]) != expected
     assert fetch.call_count == 1
     assert fetch.call_args.args[5]['produtos'] == [{'idProduto': 101}]
+
+
+def test_search_listing_price_reads_root_state(monkeypatch):
+    import html
+    import json
+    from seda.parsers import extract_next_data, parse_listing
+    from seda.casas_bahia import price_api
+    from seda.casas_bahia.browser_probe_session import ProbeBrowserSession
+    payload = extract_next_data(_listing_html())
+    payload['props']['initialState'] = payload['props']['pageProps'].pop('initialState')
+    raw = '<script id="__NEXT_DATA__" type="application/json">' + html.escape(json.dumps(payload)) + '</script>'
+    session = search_fallback.SearchSession()
+    driver = Mock(current_url=TV_URL, page_source=raw)
+    session.browser = SimpleNamespace(driver=driver, _prepare_document=ProbeBrowserSession()._prepare_document)
+    session.prepare = lambda: None
+    session.pace = lambda: None
+    session.observe_status = lambda: None
+    monkeypatch.setattr(browser_api, '_frame', lambda _: {})
+    monkeypatch.setattr(price_api, '_headers', lambda: {})
+    monkeypatch.setattr(price_api, '_params', lambda: {})
+    fetch = Mock(return_value=({'status_code': 200}, {'Ofertas': [{'PrecoVenda': {
+        'IdProduto': 101, 'IdSku': 201, 'IdLojista': 10037, 'Preco': 1500}}]}))
+    monkeypatch.setattr(browser_api, '_browser_fetch', fetch)
+    result = session.listing(TV_URL)
+    rows = parse_listing(result['text'], 'Casas Bahia', 'https://www.casasbahia.com.br', TV_URL)
+    assert fetch.call_count == 1 and rows[0]['final_sku_price']
+    assert not mode3_prices.pending(rows[0])
 
 
 @pytest.mark.parametrize('winner', ['api','search','zenrows',None])

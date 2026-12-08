@@ -127,7 +127,8 @@ class SearchSession:
         from . import browser_api, price_api
 
         try:
-            products = extract_next_data(raw)['props']['pageProps']['initialState']['search']['results']['products']
+            prepared = self.browser._prepare_document(raw)
+            products = extract_next_data(prepared)['props']['pageProps']['initialState']['search']['results']['products']
             items = [dict(p, sku=p.get('idSku')) for p in products if isinstance(p, dict)]
             product_items, sku_items = price_api._price_items(items)
             if not product_items and not sku_items:
