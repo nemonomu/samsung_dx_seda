@@ -41,6 +41,7 @@ def test_listing_actual_mode_dispatch_order(monkeypatch, winning_route):
     monkeypatch.setattr(browser_api, 'fetch_listing', primary)
     monkeypatch.setattr(search_fallback, 'SearchSession', lambda: SimpleNamespace(listing=search, pace=lambda: None, page_ids={}))
     monkeypatch.setattr(zenrows_client, 'request_url', paid)
+    monkeypatch.setattr(search_fallback, '_zenrows_listing_prices', lambda _: [])
     result = listing_modes.fetch_listing(TV_URL, mode='3')
     assert result['success'] == (winning_route is not None)
     expected = {'api':['api'], 'search':['api','search'], 'zenrows':['api','search','zenrows'],
@@ -55,6 +56,32 @@ def test_backup_rejects_wrong_page_and_repeated_page():
     search_fallback.admit(_listing_html(), TV_URL, pages)
     with pytest.raises(Exception, match='earlier_page_repeated'):
         search_fallback.admit(_listing_html(page=2), TV_URL.replace('page=1','page=2'), pages)
+
+
+@pytest.mark.parametrize('status,sku,expected', [(True, 201, True), (True, 202, False), (False, 201, False)])
+def test_zenrows_listing_price_through_mode3_backup(monkeypatch, status, sku, expected):
+    import json
+    from seda.parsers import parse_listing
+    from seda.casas_bahia import price_api
+    monkeypatch.setattr(browser_api, 'fetch_listing', lambda *a, **k: _blocked_result())
+    monkeypatch.setattr(search_fallback, 'SearchSession', lambda: SimpleNamespace(
+        listing=Mock(side_effect=RuntimeError), pace=lambda: None, page_ids={}))
+    monkeypatch.setattr(search_fallback, 'pace', lambda: None)
+    monkeypatch.setattr(price_api, '_headers', lambda: {})
+    monkeypatch.setattr(price_api, '_params', lambda: {})
+    monkeypatch.setattr(zenrows_client, 'request_url', lambda *a, **k: SimpleNamespace(
+        success=True, status_code=200, text=_listing_html(), error=''))
+    data = {'Ofertas': [{'PrecoVenda': {'IdProduto': 101, 'IdSku': sku,
+                                        'IdLojista': 10037, 'Preco': 1500}}]}
+    request = Mock(return_value=SimpleNamespace(success=status, text=json.dumps(data)))
+    monkeypatch.setattr(zenrows_client, 'request_json', request)
+    result = listing_modes.fetch_listing(TV_URL, mode='3')
+    rows = parse_listing(result['text'], 'Casas Bahia', 'https://www.casasbahia.com.br', TV_URL)
+    assert result['success'] and result['method'] == 'zenrows_listing'
+    assert bool(rows[0]['final_sku_price']) == expected
+    assert mode3_prices.pending(rows[0]) != expected
+    assert request.call_count == 1
+    assert request.call_args.args[1]['produtos'] == [{'idProduto': 101}]
 
 
 @pytest.mark.parametrize('status,sku,expected', [(200, 201, True), (200, 202, False), (403, 201, False)])

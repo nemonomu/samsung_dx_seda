@@ -4,7 +4,7 @@ import atexit
 import json
 import time
 from copy import deepcopy
-from urllib.parse import unquote
+from urllib.parse import unquote, urlencode
 
 from . import browser_api_document as document, browser_listing, mode3_prices
 from .browser_probe_session import ProbeBrowserSession
@@ -123,14 +123,10 @@ class SearchSession:
         return dict(admit(raw, url, self.page_ids, prices), status_code=self.status_code)
 
     def listing_prices(self, raw):
-        from seda.parsers import extract_next_data
         from . import browser_api, price_api
 
         try:
-            prepared = self.browser._prepare_document(raw)
-            products = extract_next_data(prepared)['props']['pageProps']['initialState']['search']['results']['products']
-            items = [dict(p, sku=p.get('idSku')) for p in products if isinstance(p, dict)]
-            product_items, sku_items = price_api._price_items(items)
+            product_items, sku_items = _listing_price_items(raw)
             if not product_items and not sku_items:
                 return []
             headers = {k: v for k, v in price_api._headers().items()
@@ -148,6 +144,41 @@ class SearchSession:
             pass
         print('[seda] casas mode=3 search listing price unavailable; retaining price recovery', flush=True)
         return []
+
+
+def _listing_price_items(raw):
+    from seda.parsers import extract_next_data
+    from . import price_api
+
+    prepared = ProbeBrowserSession()._prepare_document(raw)
+    products = extract_next_data(prepared)['props']['pageProps']['initialState']['search']['results']['products']
+    return price_api._price_items([dict(p, sku=p.get('idSku')) for p in products if isinstance(p, dict)])
+
+
+def _zenrows_listing_prices(raw):
+    from . import price_api
+    from seda.magalu.zenrows_client import request_json
+
+    try:
+        product_items, sku_items = _listing_price_items(raw)
+        if not product_items and not sku_items:
+            return []
+        headers = {k: v for k, v in price_api._headers().items()
+                   if k in {'accept', 'content-type', 'x-origem', 'xaplication', 'apikey'}}
+        headers['content-type'] = 'application/json'
+        params = dict(price_api._params(), IdRegiao='126000')
+        pace()
+        result = request_json(price_api.PRICE_URL + '?' + urlencode(params),
+                              {'produtos': product_items, 'skus': sku_items},
+                              profile='premium_html', timeout=45, extra_headers=headers,
+                              extra={'custom_headers': 'true'})
+        data = json.loads(result.text) if result.success else None
+        if isinstance(data, dict) and isinstance(data.get('Ofertas'), list):
+            return [data]
+    except Exception:
+        pass
+    print('[seda] casas mode=3 zenrows listing price unavailable; retaining price recovery', flush=True)
+    return []
 
 
 def admit(raw, url, page_ids, price_payloads=None):
@@ -192,6 +223,9 @@ def fetch_listing(url, timeout=None, *, primary):
             trace.append(item)
             if response.success:
                 result = admit(response.text, url, _SESSION.page_ids)
+                prices = _zenrows_listing_prices(response.text)
+                if prices:
+                    result = admit(response.text, url, _SESSION.page_ids, prices)
                 return dict(result, method='zenrows_listing', status_code=response.status_code, trace=trace)
             item['error'] = response.error
             if response.error in {'key_missing', 'zenrows_disabled', 'zenrows_dry_run'}:
