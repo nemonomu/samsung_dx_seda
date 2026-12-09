@@ -1,6 +1,7 @@
 @echo off
 setlocal
 set "SEDA_TELEGRAM_RUN_SCOPE=all"
+set "SEDA_CASAS_ALL_WATCHDOG=1"
 
 cd /d "%~dp0"
 
