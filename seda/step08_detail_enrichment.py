@@ -939,7 +939,7 @@ def _backfill_casas_listing_prices(
     return rows
 
 
-def _merge_casas_bahia_apis(row, *, trace_rows=None, row_index=0, price_cache=None):
+def _merge_casas_bahia_apis(row, *, trace_rows=None, row_index=0, price_cache=None, price_fetcher=None):
     if row.get("retailer") != "Casas Bahia":
         return
     _clear_legacy_casas_recommendation_default(row)
@@ -1020,6 +1020,22 @@ def _merge_casas_bahia_apis(row, *, trace_rows=None, row_index=0, price_cache=No
                     trace_rows, row, row_index, row.get("product_url", ""),
                     "casas_mode11_seller_dependent_apis", success=False,
                     error="verified_seller_unavailable", detail="freight_pickup_not_requested",
+                )
+
+        if mode3 and price_fetcher is not None:
+            try:
+                from .casas_bahia.mode3_prices import pending as mode3_price_pending
+                from .casas_bahia.detail_price_recovery import is_blank as casas_price_blank
+                needs_price = mode3_price_pending(row) or casas_price_blank(row.get("final_sku_price"))
+                _backfill_casas_listing_prices(
+                    [row], trace_rows=trace_rows, row_index_offset=max(int(row_index or 1) - 1, 0),
+                    price_cache=price_cache, fetcher=price_fetcher,
+                )
+                if needs_price and not mode3_price_pending(row) and not casas_price_blank(row.get("final_sku_price")):
+                    row["fetch_method"] = _append_token(row.get("fetch_method", ""), "casas_bahia_detail_price_api")
+            except Exception as exc:
+                row["parse_status"] = _append_token(
+                    row.get("parse_status", ""), f"casas_detail_price_api_error:{type(exc).__name__}"
                 )
 
         if (
@@ -3661,6 +3677,13 @@ def _run_detail_main(root, *, is_worker):
     row_index_offset = skip if is_worker else len(enriched)
     checkpoint_every = int(os.getenv("SEDA_DETAIL_CHECKPOINT_EVERY", "25"))
     fallback_fetch = os.getenv("SEDA_DETAIL_FALLBACK_FETCH", "1").lower() not in {"0", "false", "no", "n"}
+    mode3_price_cache = {}
+    mode3_price_fetcher = None
+    if (os.getenv("SEDA_CASAS_BAHIA_LISTING_MODE", "").strip() == "3"
+            and os.getenv("SEDA_CASAS_BAHIA_API_ENRICH", "1").lower() not in {"0", "false", "no", "n"}
+            and any(row.get("retailer") == "Casas Bahia" for row in rows)):
+        from .casas_bahia.mode3_price_recovery import fetch_detail_price
+        mode3_price_fetcher = fetch_detail_price
     magalu_detail_blocked_streak = 0
     magalu_review_blocked_streak = 0
     magalu_detail_abort_threshold = int(os.getenv("SEDA_MAGALU_DETAIL_403_ABORT_THRESHOLD", "5"))
@@ -3776,10 +3799,11 @@ def _run_detail_main(root, *, is_worker):
             review_page_trace_rows=review_page_trace_rows,
             row_index=index,
         )
-        if mode11:
+        if mode11 or mode3_price_fetcher is not None:
             _merge_casas_bahia_apis(
                 row, trace_rows=subcall_trace_rows, row_index=index,
-                price_cache=mode11_price_cache,
+                price_cache=mode11_price_cache if mode11 else mode3_price_cache,
+                **({"price_fetcher": mode3_price_fetcher} if mode3_price_fetcher is not None else {}),
             )
         else:
             _merge_casas_bahia_apis(row)

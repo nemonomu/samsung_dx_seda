@@ -61,13 +61,19 @@ def fetch(endpoint, *, params=None, method="GET", headers=None, body=None, label
         return {"success": False, "error": "browser_recovery_disabled"}
     # Callers supply fixed public API endpoints, never credentials or proxy URLs.
     from urllib.parse import urlsplit
-    if urlsplit(endpoint).hostname not in {
+    host = urlsplit(endpoint).hostname
+    if host not in {
         "pdp-api.casasbahia.com.br", "recs.casasbahia.com.br",
-        "api-destaque-descoberta.casasbahia.com.br",
+        "api-destaque-descoberta.casasbahia.com.br", "api.casasbahia.com.br",
     }:
         return {"success": False, "error": "unsupported_recovery_endpoint"}
+    if host == "api.casasbahia.com.br":
+        from .price_api import PRICE_URL
+        if endpoint != PRICE_URL:
+            return {"success": False, "error": "unsupported_recovery_endpoint"}
     safe_headers = {key: value for key, value in (headers or {}).items()
-                    if key.lower() in {"accept", "content-type", "x-origem", "xaplication"}}
+                    if key.lower() in {"accept", "content-type", "x-origem", "xaplication"}
+                    or (host == "api.casasbahia.com.br" and key.lower() == "apikey")}
     if method == "POST":
         safe_headers["content-type"] = "application/json"
     with _LOCK:

@@ -47,6 +47,106 @@ def reply(*offers):
     return {"success": True, "status_code": 200, "offers": list(offers)}
 
 
+def test_detail_api_fills_pending_price_before_final_recovery(monkeypatch):
+    for name in ("PRODUCT_SOURCE", "FREIGHT", "PICKUP", "RECS", "REVIEW"):
+        monkeypatch.setenv("SEDA_CASAS_BAHIA_" + name + "_API", "0")
+    source = row(seller="")
+    fetch = Mock(side_effect=[reply(offer(skuId="999")), reply(offer())])
+    trace = []
+
+    detail._merge_casas_bahia_apis(source, price_fetcher=fetch, price_cache={}, trace_rows=trace, row_index=6)
+
+    assert source["final_sku_price"] == "R$3.558,90"
+    assert source["seller_id"] == "22161"
+    assert not mode3_prices.pending(source)
+    assert fetch.call_count == 2
+    assert _format_row(source, datetime(2026, 12, 10))["final_sku_price"] == "R$3.558,90"
+    final_fetch = Mock()
+    detail._backfill_casas_listing_prices([source], fetcher=final_fetch)
+    final_fetch.assert_not_called()
+
+
+def test_detail_price_failure_keeps_final_recovery_available(monkeypatch):
+    for name in ("PRODUCT_SOURCE", "FREIGHT", "PICKUP", "RECS", "REVIEW"):
+        monkeypatch.setenv("SEDA_CASAS_BAHIA_" + name + "_API", "0")
+    source = row()
+    detail._merge_casas_bahia_apis(source, price_fetcher=Mock(return_value=reply(offer(skuId="999"))), price_cache={})
+    assert source["final_sku_price"] == "" and mode3_prices.pending(source)
+
+    detail._backfill_casas_listing_prices([source], fetcher=Mock(return_value=reply(offer())))
+    assert source["final_sku_price"] == "R$3.558,90" and not mode3_prices.pending(source)
+
+
+def test_detail_pipeline_saves_api_price_before_final_pass(tmp_path, monkeypatch):
+    source = row(seller="", product_line="REF", retailer_product_id="87599435",
+                 product_url="https://www.casasbahia.com.br/geladeira/p/1576385899")
+    target = tmp_path / "output" / "seda_final_targets.csv"
+    output = tmp_path / "output" / "final_output_enriched.csv"
+    write_csv(target, [source], columns=OUTPUT_COLUMNS)
+    for key, value in {
+        "SEDA_DETAIL_TARGET_CSV": str(target), "SEDA_DETAIL_OUTPUT_CSV": str(output),
+        "SEDA_DETAIL_SKIP": "0", "SEDA_DETAIL_LIMIT": "0", "SEDA_DETAIL_WORKER_ID": "",
+        "SEDA_DETAIL_FALLBACK_FETCH": "0", "SEDA_MAGALU_DETAIL_WORKERS": "1",
+        "SEDA_MAGALU_SHIPPING_BACKFILL_ONLY": "0", "SEDA_ACTIVE_RETAILER": "casas_bahia",
+        "SEDA_PRODUCT_LINE": "REF",
+    }.items():
+        monkeypatch.setenv(key, value)
+    for name in ("PRODUCT_SOURCE", "FREIGHT", "PICKUP", "RECS", "REVIEW"):
+        monkeypatch.setenv("SEDA_CASAS_BAHIA_" + name + "_API", "0")
+    for name in ("_magalu_graphql_detail", "_merge_magalu_reviews", "_merge_magalu_pdp_html",
+                 "_merge_magalu_similar", "_merge_magalu_review_pages"):
+        monkeypatch.setattr(detail, name, Mock(return_value=None))
+    for name in ("_backfill_magalu_detail_blanks", "_backfill_magalu_tv_skus_from_title_url",
+                 "_backfill_magalu_zenrows_fields", "_backfill_casas_zenrows_fields",
+                 "_backfill_magalu_shipping_blanks"):
+        monkeypatch.setattr(detail, name, lambda rows, *args, **kwargs: rows)
+    from seda.casas_bahia import browser_recovery
+    def api_reply(sku):
+        return {"success": True, "status_code": 200, "data": {"Ofertas": [{
+            "PrecoVenda": {"IdProduto": 87599435, "IdSku": sku, "IdLojista": 24506, "Preco": 2289},
+            "DescontoFormaPagamento": {"PrecoVendaComDesconto": 2243.22, "DescricaoDesconto": "no PIX"},
+        }]}}
+    fetch = Mock(side_effect=[api_reply(1576385905), api_reply(1576385899)])
+    monkeypatch.setattr(browser_recovery, "fetch", fetch)
+
+    detail._run_detail_main(tmp_path, is_worker=False)
+
+    saved = read_csv(output)[0]
+    assert saved["final_sku_price"] == "R$2.243,22"
+    assert saved["seller_id"] == "24506"
+    assert not mode3_prices.pending(saved)
+    assert "casas_bahia_detail_price_api" in saved["fetch_method"]
+    assert fetch.call_count == 2
+
+
+def test_detail_price_adapter_uses_shared_browser_and_preserves_exact_identity(monkeypatch):
+    from seda.casas_bahia import browser_recovery
+    response = {"success": True, "status_code": 200, "data": {"Ofertas": [
+        {"PrecoVenda": {"IdProduto": 87459673, "IdSku": 55071153, "IdLojista": 22161, "Preco": 3558.9}}
+    ]}}
+    fetch = Mock(return_value=response)
+    monkeypatch.setattr(browser_recovery, "fetch", fetch)
+    result = recovery.fetch_detail_price([{"id": "87459673", "sku": "55071153", "lojista": "22161"}])
+    assert result["success"] and result["offers"][0]["skuId"] == "55071153"
+    assert fetch.call_args.kwargs["body"] == {"produtos": [], "skus": [{"idLojista": 22161, "idSku": 55071153}]}
+    assert fetch.call_args.kwargs["label"] == "detail_price_87459673_55071153"
+
+
+def test_shared_browser_accepts_price_key_only_for_exact_price_endpoint(monkeypatch):
+    from seda.casas_bahia import browser_recovery
+    session = Mock()
+    session.fetch.return_value = {"success": True, "status_code": 200, "data": {}}
+    monkeypatch.setattr(browser_recovery, "_SESSION", session)
+    headers = {"apikey": "test-key", "accept": "application/json", "private-header": "ignore"}
+
+    browser_recovery.fetch(price_api.PRICE_URL, method="POST", headers=headers)
+    assert session.fetch.call_args.args[3]["apikey"] == "test-key"
+    assert "private-header" not in session.fetch.call_args.args[3]
+    assert not browser_recovery.fetch("https://api.casasbahia.com.br/other", headers=headers)["success"]
+    browser_recovery.fetch("https://pdp-api.casasbahia.com.br/example", headers=headers)
+    assert "apikey" not in session.fetch.call_args.args[3]
+
+
 def test_main_and_bsr_keep_their_seller_and_distinct_prices():
     rows = [row(bsr_rank="5"), row("10037", "bsr")]
     fetch = Mock(return_value=reply(offer("10037", 3779.11), offer()))
