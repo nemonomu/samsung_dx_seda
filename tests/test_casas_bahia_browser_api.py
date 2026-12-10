@@ -268,6 +268,16 @@ class SessionTests(unittest.TestCase):
             data["queries"] = queries
         return [response(data), response({"Ofertas": [offer(sku, product_id)]})]
 
+    def test_sellerless_listing_requests_and_uses_exact_sku_price(self):
+        data = {"products": [product(100, 10)]}
+        prices = {"Ofertas": [offer(101, 10, 7, 800), offer(100, 10, 7, 900)]}
+        with patch.object(api, "_browser_fetch", side_effect=[response(data), response(prices)]) as fetch:
+            result = self.session.fetch(URL)
+        self.assertTrue(result["success"])
+        self.assertIn({"idSku": 100}, fetch.call_args_list[1].args[5]["skus"])
+        self.assertIn('"currentPrice": 900', result["text"])
+        self.assertNotIn("casas_mode3_price_pending", result["text"])
+
     def test_bootstrap_once_then_two_api_calls_per_page(self):
         with patch.object(api, "_browser_fetch", side_effect=self.good() + self.good(200, 20)) as fetch:
             first = self.session.fetch(URL)

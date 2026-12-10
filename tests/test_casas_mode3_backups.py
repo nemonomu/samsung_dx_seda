@@ -213,3 +213,17 @@ def test_paid_price_uses_exact_sku_and_central_client(monkeypatch):
     assert request.call_args.args[1]['produtos'] == []
     assert request.call_args.args[1]['skus']
     assert 'IdRegiao=126000' in request.call_args.args[0]
+
+
+def test_mode3_listing_requests_sku_without_a_seller():
+    from seda.casas_bahia import price_api
+
+    products = [
+        {'id': '87599435', 'sku': '1576385899'},
+        {'id': '87599435', 'sku': '1576385899'},
+        {'id': '101', 'sku': '201', 'lojista': '10037'},
+    ]
+    ids, skus = price_api._mode3_listing_price_items(products)
+    assert ids == [{'idProduto': 87599435}, {'idProduto': 101}]
+    assert skus == [{'idLojista': 10037, 'idSku': 201}, {'idSku': 1576385899}]
+    assert price_api._price_items(products)[1] == [{'idLojista': 10037, 'idSku': 201}]
