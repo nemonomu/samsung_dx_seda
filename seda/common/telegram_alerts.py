@@ -9,6 +9,8 @@ import re
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
+from seda.common.collection_watchdog import Watchdog
+
 
 COLLECTION_STEPS = {
     "main_list": "목록 수집",
@@ -50,7 +52,11 @@ def record_collection_output(line):
     if worker_step and worker_step[1] in SHARED_LISTING_STEPS:
         state["stage"] = COLLECTION_STEPS[SHARED_LISTING_STEPS[worker_step[1]]]
         state["reason"] = None
+        if state["watchdog"]:
+            state["watchdog"].write("progress", state["stage"])
         return
+    if state["watchdog"]:
+        state["watchdog"].activity()
     http_error = _http_error.match(line)
     if http_error:
         state["reason"] = f"HTTP {http_error[1]}"
@@ -69,11 +75,19 @@ def watch_collection_step(retailer, product_line, step, *, dry_run, log):
         yield
         return
     state = {"stage": COLLECTION_STEPS.get(step, "목록 수집"), "reason": None}
+    watchdog = Watchdog.start(retailer, scope, product_line, state["stage"])
+    state["watchdog"] = watchdog
+
+    def stopped(reason):
+        if watchdog and watchdog.write("stop", [state["stage"], reason]):
+            return
+        send_collection_notice(scope, retailer, product_line, state["stage"], reason, log)
+
     active = _active_step.set(state)
     try:
         yield
     except KeyboardInterrupt:
-        _notify(scope, retailer, product_line, state["stage"], "사용자 중단 (Ctrl+C)", log)
+        stopped("사용자 중단 (Ctrl+C)")
         raise
     except SystemExit as exc:
         if isinstance(exc.code, int) and exc.code in INTERRUPT_CODES:
@@ -83,13 +97,16 @@ def watch_collection_step(retailer, product_line, step, *, dry_run, log):
         else:
             reason = state["reason"] or "수집 단계 오류"
         if exc.code is not None and exc.code != 0:
-            _notify(scope, retailer, product_line, state["stage"], reason, log)
+            stopped(reason)
         raise
     except Exception as exc:
         reason = "응답 시간 초과" if isinstance(exc, TimeoutError) else "수집 단계 오류"
-        _notify(scope, retailer, product_line, state["stage"], reason, log)
+        stopped(reason)
         raise
     finally:
+        if watchdog:
+            watchdog.write("done")
+            watchdog.close()
         _active_step.reset(active)
 
 
@@ -114,14 +131,15 @@ def _credentials():
     return token.strip() if isinstance(token, str) else "", str(chat_id or "").strip()
 
 
-def _notify(scope, retailer, product_line, stage, reason, log):
+def send_collection_notice(scope, retailer, product_line, stage, reason, log, title="수집 중단"):
     try:
         token, chat_id = _credentials()
         if not token or not chat_id:
             status = "not_configured"
         else:
             product = product_line if product_line in {"TV", "REF", "LDY"} else "기타"
-            message = f"🛑 [SEDA {scope} · {RETAILERS[retailer]} · {product}] 수집 중단\n{stage} · {reason}"
+            icon = "⚠️" if title == "진행 지연" else "🛑"
+            message = f"{icon} [SEDA {scope} · {RETAILERS[retailer]} · {product}] {title}\n{stage} · {reason}"
             _send(token, chat_id, message)
             status = "sent"
     except (Exception, KeyboardInterrupt):
