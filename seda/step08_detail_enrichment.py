@@ -1030,7 +1030,13 @@ def _merge_casas_bahia_apis(row, *, trace_rows=None, row_index=0, price_cache=No
         ):
             freight = fetch_freight(sku_id, seller_id, referer_url=row.get("product_url", ""))
             if freight.get("success"):
+                freight_before = row.get("delivery_availability", "")
                 _merge_non_empty(row, freight.get("detail") or {})
+                from .casas_bahia.freight_evidence import record_application
+                record_application({"sku_id": sku_id, "seller_id": seller_id,
+                                    "_freight_evidence_id": freight.get("_freight_evidence_id")},
+                                   freight_before, row.get("delivery_availability", ""),
+                                   applied=bool((freight.get("detail") or {}).get("delivery_availability")))
                 row["fetch_method"] = _append_token(row.get("fetch_method", ""), freight.get("method", "casas_bahia_freight_api"))
                 cost = (freight.get("headers") or {}).get("X-Request-Cost", "")
                 if cost:

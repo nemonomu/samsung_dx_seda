@@ -14,6 +14,7 @@ from seda.step00_config import run_root
 
 from .detail_api import _freight_detail, _is_freight_calculation_error
 from .diagnostics import Span, trace
+from .freight_evidence import record_response, record_application, record_output
 
 
 DEFAULT_WARMUP_URL = (
@@ -224,7 +225,7 @@ async def _native_attempt(page, target, args, expected, *, manual):
                 await _click_freight_button(page, args)
         with Span('native_response_wait'):
             response = await pending
-        return await _response_item(response, target)
+        return await _response_item(response, target, zipcode=args.zipcode, attempt=2 if manual else 1)
     finally:
         page.remove_listener('response', received)
         if not pending.done():
@@ -254,14 +255,20 @@ async def _native_out_of_stock(page, target):
 
 
 @trace('native_response_body')
-async def _response_item(response, target):
+async def _response_item(response, target, *, zipcode="", attempt=None):
     result = {key: target.get(key) for key in ('row_index', 'sku_id', 'seller_id')}
     result.update(status=response.status, ok=response.ok,
                   content_type=response.headers.get('content-type', ''), text='')
     try:
         result['text'] = await response.text()
     except Exception:
+        record_response(source="native_xhr", sku_id=target.get('sku_id'), seller_id=target.get('seller_id'),
+                        zipcode=zipcode, status_code=response.status, attempt=attempt,
+                        accepted=False, reason="body_read_error")
         return {**result, 'ok': False, 'error': 'body_read_error', 'reason': 'body_read_error'}
+    result['_freight_evidence_id'] = record_response(
+        source="native_xhr", sku_id=target.get('sku_id'), seller_id=target.get('seller_id'),
+        zipcode=zipcode, status_code=response.status, attempt=attempt, text=result['text'])
     detail = _detail_from_text(result['text'])
     if detail.get('delivery_availability'):
         result['reason'] = 'completed'
@@ -365,6 +372,7 @@ async def _fetch_batch(page, batch, args):
             status: response.status,
             ok: response.ok,
             content_type: response.headers.get("content-type") || "",
+            _freight_evidence_text: text,
             text: response.ok ? text : text.slice(0, 200)
           };
         } catch (error) {
@@ -418,6 +426,10 @@ async def _fetch_batch(page, batch, args):
             with Span('cdp_batch_attempt', attempt=attempt + 1, batch_size=len(batch)):
                 result = await asyncio.wait_for(page.evaluate(script, payload), batch_timeout)
             for item in result.get('items', []):
+                item['_freight_evidence_id'] = record_response(
+                    source="cdp_fetch", sku_id=item.get('sku_id'), seller_id=item.get('seller_id'),
+                    zipcode=args.zipcode, status_code=item.get('status'), attempt=attempt + 1,
+                    text=item.pop('_freight_evidence_text', item.get('text', '')))
                 with Span('cdp_freight_response', sku_id=item.get('sku_id'), seller_id=item.get('seller_id'),
                           row_index=item.get('row_index')) as span:
                     span.observe(item)
@@ -493,6 +505,17 @@ def _targets(rows, args):
 
 
 def _merge_result(rows, item, stats, errors):
+    row = rows[item['row_index']]
+    before = row.get('delivery_availability', '')
+    updated_before = stats['updated']
+    try:
+        return _merge_result_impl(rows, item, stats, errors)
+    finally:
+        record_application(item, before, row.get('delivery_availability', ''),
+                           applied=stats['updated'] > updated_before)
+
+
+def _merge_result_impl(rows, item, stats, errors):
     if item.get('skipped'):
         stats.update(native_skipped=1)
         _append_status(rows[item['row_index']], 'freight_native_skipped_out_of_stock')
@@ -583,6 +606,7 @@ def _write_csv(path, rows, fieldnames):
         writer = csv.DictWriter(handle, fieldnames=fieldnames, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(rows)
+    record_output(path, casas_only=True)
 
 
 def main():

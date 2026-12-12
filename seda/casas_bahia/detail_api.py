@@ -41,6 +41,7 @@ PICKUP_API = "https://vv-retira-ponto-retirada-api-retira.viavarejo.com.br/api/v
 PRODUCT_SOURCE_URL = f"{PDP_API}/api/v2/sku/source/CB"
 
 from seda.casas_bahia.diagnostics import Span, trace, timed_request, timed_sleep
+from .freight_evidence import record_response
 
 @trace('product_source')
 def fetch_product_source(sku_id, timeout=None):
@@ -591,10 +592,16 @@ def fetch_freight(sku_id, seller_id, zipcode=None, timeout=None, referer_url=Non
             try:
                 response = _freight_get(transport, url, params, headers, timeout)
             except Exception as exc:
+                record_response(source=transport, sku_id=sku_id, seller_id=seller_id,
+                                zipcode=zipcode, attempt=attempt + 1, accepted=False,
+                                reason="request_exception")
                 last_error = f"{transport}_{type(exc).__name__}: {exc}"
                 retryable = retryable or is_retryable_exc(exc)
                 continue
             if response.status_code != 200 or "json" not in response.headers.get("content-type", ""):
+                record_response(source=transport, sku_id=sku_id, seller_id=seller_id,
+                                zipcode=zipcode, attempt=attempt + 1, status_code=response.status_code,
+                                text=response.text, accepted=False, reason="not_admitted")
                 content_type = response.headers.get("content-type", "")[:60]
                 body_len = len(response.text or "")
                 prefix = "blocked" if _blocked_response(response.text, response.status_code) else "status"
@@ -606,9 +613,17 @@ def fetch_freight(sku_id, seller_id, zipcode=None, timeout=None, referer_url=Non
             try:
                 data = response.json()
             except ValueError:
+                record_response(source=transport, sku_id=sku_id, seller_id=seller_id,
+                                zipcode=zipcode, attempt=attempt + 1, status_code=response.status_code,
+                                accepted=False, reason="invalid_json")
                 last_error = "invalid_json"
                 continue
-            return {"success": True, "detail": _freight_detail(data), "method": f"{transport}_freight_api"}
+            detail = _freight_detail(data)
+            evidence_id = record_response(source=transport, sku_id=sku_id, seller_id=seller_id,
+                                          zipcode=zipcode, attempt=attempt + 1, status_code=response.status_code,
+                                          data=data, detail=detail, accepted=True)
+            return {"success": True, "detail": detail, "method": f"{transport}_freight_api",
+                    "_freight_evidence_id": evidence_id}
         if attempt < retries and retryable:
             sleep_backoff(attempt, retry_after=retry_after)
             continue
@@ -660,6 +675,8 @@ def _fetch_freight_zenrows_pdp(product_url, sku_id, seller_id, zipcode=None, tim
             last_headers = result.headers
             last_method = f"zenrows_pdp_shipping:{result.estimated_multiplier}"
             if not result.success:
+                record_response(source="zenrows_xhr", sku_id=sku_id, seller_id=seller_id,
+                                zipcode=zipcode, attempt=attempt + 1, accepted=False, reason="proxy_failed")
                 last_error = f"zenrows_pdp_{result.error or result.status_code}"
                 if result.error in {
                     "zenrows_disabled",
@@ -670,13 +687,22 @@ def _fetch_freight_zenrows_pdp(product_url, sku_id, seller_id, zipcode=None, tim
                 continue
             payload = _parse_json_text(result.text)
             if not isinstance(payload, dict):
+                record_response(source="zenrows_xhr", sku_id=sku_id, seller_id=seller_id,
+                                zipcode=zipcode, attempt=attempt + 1, accepted=False, reason="invalid_json")
                 last_error = "zenrows_pdp_invalid_json"
                 continue
-            data = _freight_json_from_zenrows_payload(payload, sku_id, seller_id)
+            freight_metadata = {}
+            data = _freight_json_from_zenrows_payload(payload, sku_id, seller_id, metadata=freight_metadata)
             if not isinstance(data, dict):
+                record_response(source="zenrows_xhr", sku_id=sku_id, seller_id=seller_id,
+                                zipcode=zipcode, attempt=attempt + 1, accepted=False, reason="missing_xhr")
                 last_error = "zenrows_pdp_missing_freight_xhr"
                 continue
             detail = _freight_detail(data)
+            evidence_id = record_response(source="zenrows_xhr", sku_id=sku_id, seller_id=seller_id,
+                                          zipcode=zipcode, attempt=attempt + 1, data=data, detail=detail,
+                                          status_code=freight_metadata.get("status_code"),
+                                          accepted=bool(detail.get("delivery_availability") or detail.get("pick_up_availability")))
             if not detail.get("delivery_availability") and not detail.get("pick_up_availability"):
                 last_error = "zenrows_pdp_empty_freight"
                 continue
@@ -685,6 +711,7 @@ def _fetch_freight_zenrows_pdp(product_url, sku_id, seller_id, zipcode=None, tim
                 "detail": detail,
                 "method": last_method,
                 "headers": last_headers,
+                "_freight_evidence_id": evidence_id,
             }
     finally:
         if restore_session_id is None:
@@ -723,7 +750,7 @@ def _parse_json_text(text):
     except ValueError:
         return None
 
-def _freight_json_from_zenrows_payload(payload, sku_id, seller_id):
+def _freight_json_from_zenrows_payload(payload, sku_id, seller_id, metadata=None):
     expected = f"/sku/{sku_id}/freight/seller/{seller_id}/"
     candidates = []
     for entry in payload.get("xhr") or []:
@@ -736,10 +763,14 @@ def _freight_json_from_zenrows_payload(payload, sku_id, seller_id):
     for entry in candidates:
         data = _parse_json_text(entry.get("body") or "")
         if isinstance(data, dict) and data.get("options"):
+            if metadata is not None:
+                metadata["status_code"] = entry.get("status_code", entry.get("status"))
             return data
     for entry in candidates:
         data = _parse_json_text(entry.get("body") or "")
         if isinstance(data, dict):
+            if metadata is not None:
+                metadata["status_code"] = entry.get("status_code", entry.get("status"))
             return data
     return None
 

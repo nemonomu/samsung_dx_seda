@@ -144,6 +144,9 @@ def _main(root):
         casas_bahia_last_known_db=casas_recovery_stats,
     )
     publish_listing_column_evidence(root, output_rows, now, _active_retailer())
+    if _active_retailer() == "casas_bahia":
+        from .casas_bahia.freight_evidence import record_output
+        record_output(output, root=root, source_rows=rows, casas_only=True)
     print(f"[seda] wrote {output} rows={len(output_rows)}")
 
 def _source_path(root):

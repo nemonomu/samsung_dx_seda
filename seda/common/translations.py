@@ -137,6 +137,18 @@ def _translate_discount_type(text):
 
 def _translate_delivery(text):
     normalized = _normalize(text)
+    if normalized == "desculpe! no momento este produto nao pode ser entregue na regiao informada.":
+        return "Sorry! This product cannot currently be delivered to the specified region."
+    if normalized == "timeout ao chamar api de frete logistico.":
+        return "Timeout while calling the shipping API."
+    # Also repair partially translated CSV input, without normalizing already
+    # English dates (which must remain unchanged on subsequent CSV writes).
+    partial_normal = re.fullmatch(r"normal\s+by\s+(.+)", text, re.I)
+    if partial_normal and re.search(
+        r"\b(?:amanha|hoje|segunda|terca|quarta|quinta|sexta|sabado|domingo)\b",
+        _normalize(partial_normal.group(1)),
+    ):
+        return f"Normal by {_translate_date_text(partial_normal.group(1))}"
     if normalized == "receba em casa":
         return "Receive at home"
     if re.search(r"\breceba\s+hoje\b", normalized, re.I):
@@ -292,8 +304,8 @@ def _translate_date_text(value):
         month = MONTH_TRANSLATIONS.get(weekday_last.group(2), weekday_last.group(2))
         return f"{weekday}, {month} {weekday_last.group(1)}"
     parts = [part.strip() for part in normalized.split(",")]
-    if parts:
-        parts[0] = WEEKDAY_TRANSLATIONS.get(parts[0], parts[0])
+    date_words = {**WEEKDAY_TRANSLATIONS, "amanha": "tomorrow", "hoje": "today"}
+    parts = [date_words.get(part, part) for part in parts]
     translated = ", ".join(parts)
     for source, target in MONTH_TRANSLATIONS.items():
         translated = re.sub(rf"\b{re.escape(source)}\b", target, translated, flags=re.I)
