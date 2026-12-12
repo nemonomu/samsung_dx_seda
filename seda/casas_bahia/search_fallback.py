@@ -152,7 +152,7 @@ def _listing_price_items(raw):
 
     prepared = ProbeBrowserSession()._prepare_document(raw)
     products = extract_next_data(prepared)['props']['pageProps']['initialState']['search']['results']['products']
-    return price_api._price_items([dict(p, sku=p.get('idSku')) for p in products if isinstance(p, dict)])
+    return price_api._mode3_listing_price_items([dict(p, sku=p.get('idSku')) for p in products if isinstance(p, dict)])
 
 
 def _zenrows_listing_prices(raw):

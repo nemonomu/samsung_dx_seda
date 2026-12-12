@@ -59,6 +59,30 @@ def _review_notice(row, result, cache, row_index):
         _notice(f"[seda] casas mode=3 price_recovery row={row_index} review_log_failed=true")
 
 
+def fetch_detail_price(products, *, include_offers=True):
+    """Use the existing detail browser session for the same verified price API."""
+    from . import browser_recovery, browser_listing_url_first, price_api
+
+    product_items, sku_items = price_api._price_items(products)
+    if not product_items and not sku_items:
+        return {"success": False, "status_code": 0, "offers": []}
+    identity = products[0] if products else {}
+    label = "detail_price_" + (_positive_id(identity.get("id")) or "unknown")
+    label += "_" + (_positive_id(identity.get("sku")) or "product")
+    headers = {key: value for key, value in price_api._headers().items()
+               if key in {"accept", "content-type", "x-origem", "xaplication", "apikey"}}
+    time.sleep(5)
+    result = browser_recovery.fetch(
+        price_api.PRICE_URL, params=dict(price_api._params(), IdRegiao="126000"),
+        method="POST", headers=headers,
+        body={"produtos": [] if sku_items else product_items, "skus": sku_items}, label=label,
+    )
+    data = result.get("data")
+    good = result.get("success") and isinstance(data, dict) and isinstance(data.get("Ofertas"), list)
+    offers = list(browser_listing_url_first._normalize_offers([data], allow_partial=True).values()) if good else []
+    return {"success": bool(good), "status_code": result.get("status_code", 0), "offers": offers}
+
+
 class BrowserPriceFetcher:
     """One owned Mode-3 Chrome for this pass; no direct REST or paid fallback."""
 

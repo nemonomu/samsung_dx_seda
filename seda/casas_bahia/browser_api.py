@@ -451,7 +451,7 @@ class _APISession:
                 parser_data, context = _parser_context(data, requested)
                 item.update(context)
                 products = parser_data["products"]
-                product_items, sku_items = price_api._price_items(products)
+                product_items, sku_items = price_api._mode3_listing_price_items(products)
                 if not product_items and not sku_items:
                     raise browser_listing.EvidenceError("empty_price_items")
                 price_headers = {key: value for key, value in price_api._headers().items()

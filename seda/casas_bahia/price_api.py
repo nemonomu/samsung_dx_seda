@@ -118,6 +118,19 @@ def _price_items(products):
     return product_items, sku_items
 
 
+def _mode3_listing_price_items(products):
+    product_items, sku_items = _price_items(products)
+    seen_skus = {item["idSku"] for item in sku_items}
+    for product in products:
+        if not isinstance(product, dict):
+            continue
+        sku = _int_value(product.get("sku"))
+        if sku is not None and sku not in seen_skus:
+            sku_items.append({"idSku": sku})
+            seen_skus.add(sku)
+    return product_items, sku_items
+
+
 def _int_value(value):
     text = str(value or "").strip()
     if not text.isdigit():
