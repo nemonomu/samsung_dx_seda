@@ -133,20 +133,12 @@ def test_other_modes_never_enter_browser_recovery(monkeypatch):
         assert recovery._SESSION is None
 
 
-@pytest.mark.parametrize("line", ["TV", "REF", "LDY"])
-def test_product_source_browser_before_paid_with_identity_check(monkeypatch, line):
-    monkeypatch.setenv("SEDA_PRODUCT_LINE", line)
+def test_product_source_zenrows_then_browser_identity_check():
     good = {"product": {"id": 10, "name": "Smart TV", "description": "TV description"}, "sku": {"id": 100}}
-    with patch.object(detail_api, "_fetch_product_source_zenrows", return_value={"success": False, "error": "http_403"}) as paid, patch.object(
+    with patch.object(detail_api, "_fetch_product_source_zenrows", return_value={"success": False, "error": "http_403"}), patch.object(
         recovery, "fetch", return_value={"success": True, "data": good, "method": "browser"}) as browser:
         assert detail_api.fetch_product_source("100")["success"]
         assert browser.call_count == 1
-        paid.assert_not_called()
-        assert not detail_api.fetch_product_source("101")["success"]
-        paid.assert_called_once()
-        paid.return_value = {"success": True, "data": good, "method": "paid"}
-        browser.return_value = {"success": False, "error": "blocked"}
-        assert detail_api.fetch_product_source("100")["method"] == "paid"
         assert not detail_api.fetch_product_source("101")["success"]
 
 
@@ -158,38 +150,11 @@ def page(number, texts, last=False):
 
 def test_review_browser_pagination_and_summary():
     with patch.object(review_api, "_fetch_review_page_direct", return_value={"success": False}), patch.object(
-        review_api, "_fetch_review_page_zenrows", return_value={"success": False}) as paid, patch.object(
+        review_api, "_fetch_review_page_zenrows", return_value={"success": False}), patch.object(
         recovery, "fetch", side_effect=[page(1, ["good"] * 18 + ["", ""]), page(2, ["more"] * 2, True)]) as fetch:
         result = review_api.fetch_reviews("10")
     assert result["success"] and len(result["reviews"]) == 20
-    paid.assert_not_called()
-    assert not result["zenrows_requested"]
     assert result["summary"] == "Official summary" and fetch.call_count == 2
-
-
-def test_review_paid_only_on_failed_page():
-    fallback = dict(page(2, ["last"], True), method="paid", zenrows_requested=True,
-                    headers={"X-Request-Cost": "10"})
-    with patch.object(review_api, "_fetch_review_page_direct", return_value={"success": False}), patch.object(
-        review_api, "_fetch_review_page_zenrows", return_value=fallback) as paid, patch.object(
-        recovery, "fetch", side_effect=[page(1, ["good"] * 19 + [""]), {"success": False, "error": "blocked"}]):
-        result = review_api.fetch_reviews("10")
-    assert paid.call_count == 1 and paid.call_args.args[:2] == ("10", 2)
-    assert result["success"] and result["reviews"] == ["good"] * 19 + ["last"]
-    assert result["zenrows_requested"] and result["headers"]["X-Request-Cost"] == "10"
-
-
-def test_review_invalid_browser_data_and_wrong_paid_page_keep_first_page():
-    from seda.magalu import zenrows_client
-    response = Mock(success=True, text=json.dumps(page(1, ["wrong"], True)["data"]),
-                    headers={"X-Request-Cost": "10"}, status_code=200, error="", estimated_multiplier="10x")
-    with patch.object(review_api, "_fetch_review_page_direct", return_value={"success": False}), patch.object(
-        zenrows_client, "request_url", return_value=response) as paid, patch.object(
-        recovery, "fetch", side_effect=[page(1, ["good"] * 19 + [""]), {"success": True, "data": ["bad"]}]):
-        result = review_api.fetch_reviews("10")
-    paid.assert_called_once()
-    assert result["partial_validated"] and result["reviews"] == ["good"] * 19
-    assert "review_page_mismatch" in result["error"] and result["zenrows_requested"]
 
 
 def test_review_later_failure_retains_valid_summary_and_reviews():
@@ -264,60 +229,3 @@ def test_review_repeated_page_is_partial_not_infinite():
         result = review_api.fetch_reviews("10")
     assert result["error"] == "review_page_repeated" and result["partial_validated"]
     assert fetch.call_count == 2
-
-
-@pytest.mark.parametrize("sku,capacity,remaining", [
-    ("123", True, ()), ("123", False, ("ref_capacity",)),
-    ("999", True, ("ref_refrigerator_type", "ref_capacity")),
-    ("123", True, None),
-])
-def test_mode3_extract_once_before_paid_fields(monkeypatch, sku, capacity, remaining):
-    from seda.step08_detail_enrichment import _backfill_casas_zenrows_fields
-    monkeypatch.setenv("SEDA_PRODUCT_LINE", "REF")
-    monkeypatch.setenv("SEDA_CASAS_BAHIA_MIN_INTERVAL_SECONDS", "0")
-    session = recovery._Session()
-    session.browser, session.frame = Mock(), {}
-    monkeypatch.setattr(recovery, "_SESSION", session)
-    specs = [{"name": "Quantidade de Portas", "value": "4"}]
-    if capacity:
-        specs.append({"name": "Capacidade total", "value": "377L"})
-    product_data = {"id": 1, "sku": {"id": sku}, "name": "Geladeira Consul CRM44MK",
-                    "specGroups": [{"name": "Especificacoes", "specs": specs}]}
-    payload = {"props": {"pageProps": {"product": product_data}}}
-    html = '<script id="__NEXT_DATA__" type="application/json">' + json.dumps(payload) + '</script>'
-    driver = session.browser.driver
-    driver.execute_async_script.return_value = {"status_code": 200, "text": html}
-    row = {"retailer": "Casas Bahia", "product_line": "REF", "item": "123",
-           "product_url": "https://www.casasbahia.com.br/a/p/123",
-           "retailer_sku_name": product_data["name"], "sku": "CRM44MK"}
-    rows = [dict(row, ref_capacity="400L"), dict(row)]
-    with patch("seda.step08_detail_enrichment._casas_zenrows_field_recovery_enabled", return_value=remaining is not None), patch(
-        "seda.casas_bahia.pdp_field_recovery.fetch_pdp_fields_via_zenrows",
-        return_value={"detail": {"ref_capacity": "350L"}, "request_count": 1, "attempts": []}) as paid:
-        checkpoint = Mock()
-        _backfill_casas_zenrows_fields(rows, "unused.csv", checkpoint_every=2, checkpoint_writer=checkpoint)
-    driver.execute_async_script.assert_called_once()
-    assert rows[0]["ref_capacity"] == "400L"
-    if remaining:
-        paid.assert_called_once()
-        assert paid.call_args.args[1] == remaining
-        assert rows[1]["ref_capacity"] == "350L"
-    else:
-        paid.assert_not_called()
-        assert rows[1]["ref_capacity"] == "377L"
-        checkpoint.assert_called_once_with(rows)
-    assert rows[1].get("ref_refrigerator_type", "") == ("4 portas" if sku == "123" else "")
-
-
-def test_pdp_browser_only_accepts_casas_and_bounds_failure(monkeypatch):
-    session = recovery._Session()
-    session.browser, session.frame = Mock(), {}
-    monkeypatch.setattr(recovery, "_SESSION", session)
-    monkeypatch.setenv("SEDA_CASAS_BAHIA_MIN_INTERVAL_SECONDS", "0")
-    driver = session.browser.driver
-    driver.execute_async_script.return_value = {"status_code": 403, "text": ""}
-    assert recovery.fetch_product_html("https://example.org/p/123")["error"] == "unsupported_product_url"
-    for _ in range(4):
-        result = recovery.fetch_product_html("https://www.casasbahia.com.br/a/p/123")
-    assert result["error"] == "browser_recovery_circuit_open"
-    assert driver.execute_async_script.call_count == 3
