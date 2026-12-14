@@ -2242,6 +2242,46 @@ def _casas_zenrows_int_env(name, default, *, minimum=0, maximum=1000):
     return max(minimum, min(value, maximum))
 
 
+def _merge_casas_pdp_fields(row, result, missing_before):
+    detail = result.get("detail") or {}
+    _merge_missing_detail_fields(
+        row,
+        detail,
+        tuple(field for field in missing_before if field != "sku"),
+    )
+    if "sku" in missing_before and result.get("identity_verified") is True:
+        line = str(
+            row.get("product_line") or product_line()
+        ).strip().upper()
+        if line == "TV" and detail.get(CASAS_TV_EXACT_MODELO_FIELD) is True:
+            _merge_casas_bahia_authoritative_detail(
+                row,
+                {
+                    "sku": detail.get("sku", ""),
+                    CASAS_TV_EXACT_MODELO_FIELD: True,
+                },
+                CASAS_TV_PDP_HTML_MODEL_TOKEN,
+                identity_verified=True,
+            )
+        elif line == "REF":
+            _merge_casas_bahia_ref_detail(
+                row,
+                {"sku": detail.get("sku", "")},
+                identity_verified=True,
+            )
+        elif line == "LDY":
+            _merge_casas_bahia_ldy_detail(
+                row,
+                {"sku": detail.get("sku", "")},
+                identity_verified=True,
+            )
+    return tuple(
+        field
+        for field in missing_before
+        if _casas_zenrows_field_satisfied(row, field)
+    )
+
+
 def _merge_casas_zenrows_field_result(
     row,
     result,
@@ -2293,43 +2333,7 @@ def _merge_casas_zenrows_field_result(
                     else ""
                 ),
             )
-    detail = result.get("detail") or {}
-    _merge_missing_detail_fields(
-        row,
-        detail,
-        tuple(field for field in missing_before if field != "sku"),
-    )
-    if "sku" in missing_before and result.get("identity_verified") is True:
-        line = str(
-            row.get("product_line") or product_line()
-        ).strip().upper()
-        if line == "TV" and detail.get(CASAS_TV_EXACT_MODELO_FIELD) is True:
-            _merge_casas_bahia_authoritative_detail(
-                row,
-                {
-                    "sku": detail.get("sku", ""),
-                    CASAS_TV_EXACT_MODELO_FIELD: True,
-                },
-                CASAS_TV_PDP_HTML_MODEL_TOKEN,
-                identity_verified=True,
-            )
-        elif line == "REF":
-            _merge_casas_bahia_ref_detail(
-                row,
-                {"sku": detail.get("sku", "")},
-                identity_verified=True,
-            )
-        elif line == "LDY":
-            _merge_casas_bahia_ldy_detail(
-                row,
-                {"sku": detail.get("sku", "")},
-                identity_verified=True,
-            )
-    filled = tuple(
-        field
-        for field in missing_before
-        if _casas_zenrows_field_satisfied(row, field)
-    )
+    filled = _merge_casas_pdp_fields(row, result, missing_before)
     row["parse_status"] = _append_token(
         row.get("parse_status", ""),
         _CASAS_ZENROWS_COMPLETE_TOKEN,
@@ -2359,8 +2363,15 @@ def _backfill_casas_zenrows_fields(
     checkpoint_writer=None,
 ):
     """Recover missing allowlisted fields or a validated line-specific SKU."""
-    if not _casas_zenrows_field_recovery_enabled():
+    from .casas_bahia import browser_recovery
+    from .casas_bahia.pdp_field_recovery import extract_product_fields
+
+    paid_enabled = _casas_zenrows_field_recovery_enabled()
+    mode3 = browser_recovery.enabled()
+    if not (paid_enabled or mode3):
         return rows
+    local_cache = {}
+    local_updates = 0
     candidates = []
     requested_by_key = {}
     for row_index, row in enumerate(rows, start=1):
@@ -2374,9 +2385,33 @@ def _backfill_casas_zenrows_fields(
                 f"casas_zenrows_field_skipped:{key_error}",
             )
             continue
+        if mode3:
+            url = row["product_url"]
+            if cache_key not in local_cache:
+                try:
+                    response = browser_recovery.fetch_product_html(url)
+                    local = (extract_product_fields(response["text"], url, cache_key[0])
+                             if response.get("text") else response)
+                except Exception as exc:
+                    local = {"error": type(exc).__name__}
+                local_cache[cache_key] = local
+                _record_subcall(trace_rows, row, row_index, url, "casas_browser_pdp",
+                                success=bool(local.get("detail")), error=local.get("error", ""))
+            filled = (_merge_casas_pdp_fields(row, local_cache[cache_key], missing)
+                      if local_cache[cache_key].get("detail") else ())
+            if filled:
+                row["fetch_method"] = _append_token(row.get("fetch_method", ""), "casas_browser_pdp")
+                row["parse_status"] = _append_token(row.get("parse_status", ""),
+                                                    f"casas_browser_field_recovered:{','.join(filled)}")
+                local_updates += 1
+                if checkpoint_writer and checkpoint_every and local_updates % checkpoint_every == 0:
+                    checkpoint_writer(rows)
+                missing = _casas_zenrows_missing_fields(row)
+                if not missing:
+                    continue
         candidates.append((row_index, row, cache_key))
         requested_by_key.setdefault(cache_key, set()).update(missing)
-    if not candidates:
+    if not paid_enabled or not candidates:
         return rows
 
     from .casas_bahia.pdp_field_recovery import (

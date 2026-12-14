@@ -167,7 +167,7 @@ def _product_source_attempts():
         return []
     from .browser_recovery import enabled
     if enabled():
-        return ["zenrows", "browser"]
+        return ["browser", "zenrows"]
     if mode == "direct":
         return ["direct"]
     if mode == "direct_first":

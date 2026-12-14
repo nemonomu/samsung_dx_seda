@@ -45,15 +45,22 @@ def _fetch_reviews(session, product_id, limit=None, timeout=None, referer_url=No
         if mode3 and page > 10:
             return {"success": False, "partial_validated": bool(general), "general": general,
                     "reviews": collected, "error": "review_page_limit", "method": "+".join(fetch_methods),
-                    "review_items_seen": seen, "zenrows_requested": zenrows_requested}
+                    "review_items_seen": seen, "zenrows_requested": zenrows_requested, "headers": result_headers}
         page_result = (_fetch_review_page_browser(product_id, page, page_size) if browser_selected else
                        _fetch_review_page_direct(session, product_id, page, page_size, min(timeout, 25) if mode3 else timeout))
-        direct_error = ""
         page_method = page_result.get("method", "casas_bahia_reviews_api")
         if page_method not in fetch_methods:
             fetch_methods.append(page_method)
-        if not page_result.get("success") and not zenrows_attempted and not browser_selected:
+        if mode3 and not page_result.get("success") and not browser_selected:
             direct_error = page_result.get("error", "direct_unknown")
+            page_result = _fetch_review_page_browser(product_id, page, page_size)
+            browser_selected = page_result.get("success") is True
+            if not browser_selected:
+                page_result["error"] = _combined_errors(direct_error, page_result.get("error", "browser_unknown"))
+            if page_result.get("method") and page_result["method"] not in fetch_methods:
+                fetch_methods.append(page_result["method"])
+        if not page_result.get("success") and not zenrows_attempted:
+            previous_error = page_result.get("error", "unknown")
             zenrows_attempted = True
             fallback_result = _fetch_review_page_zenrows(
                 product_id,
@@ -69,18 +76,10 @@ def _fetch_reviews(session, product_id, limit=None, timeout=None, referer_url=No
             if not fallback_result.get("success"):
                 fallback_result = dict(fallback_result)
                 fallback_result["error"] = _combined_errors(
-                    direct_error,
+                    previous_error,
                     fallback_result.get("error", "zenrows_unknown"),
                 )
             page_result = fallback_result
-        # Preserve paid-attempt accounting even when the browser later succeeds.
-        if page_result.get("headers"):
-            result_headers = page_result["headers"]
-        if mode3 and not page_result.get("success") and not browser_selected:
-            page_result = _fetch_review_page_browser(product_id, page, page_size)
-            browser_selected = page_result.get("success") is True
-        if page_result.get("method") and page_result["method"] not in fetch_methods:
-            fetch_methods.append(page_result["method"])
         page_headers = page_result.get("headers") or {}
         if page_headers:
             result_headers = page_headers
@@ -97,9 +96,6 @@ def _fetch_reviews(session, product_id, limit=None, timeout=None, referer_url=No
                 "review_items_seen": seen,
             }
         data = page_result.get("data") or {}
-        page_method = page_result.get("method", "casas_bahia_reviews_api")
-        if page_method not in fetch_methods:
-            fetch_methods.append(page_method)
         review = data["review"]
         if not general:
             ai_summary = review.get("aiSummary") if isinstance(review.get("aiSummary"), dict) else {}
@@ -163,10 +159,7 @@ def _fetch_review_page_browser(product_id, page, page_size):
     result = fetch(REVIEWS_URL.format(product_id=product_id),
                    params={"page": page, "size": page_size, "orderBy": "MOST_USEFUL"}, label="reviews")
     if result.get("success"):
-        error = _review_payload_error(result.get("data"))
-        review = (result.get("data") or {}).get("review") or {}
-        if not error and review.get("page") is not None and str(review["page"]) != str(page):
-            error = "review_page_mismatch"
+        error = _review_payload_error(result.get("data"), page)
         if error:
             result.update(success=False, error=error)
     return result
@@ -199,7 +192,7 @@ def _fetch_review_page_direct(session, product_id, page, page_size, timeout):
         data = response.json()
     except ValueError:
         return {"success": False, "error": "direct_invalid_json", "method": "casas_bahia_reviews_api"}
-    payload_error = _review_payload_error(data)
+    payload_error = _review_payload_error(data, page)
     if payload_error:
         return {
             "success": False,
@@ -272,7 +265,7 @@ def _fetch_review_page_zenrows(product_id, page, page_size, timeout, referer_url
             "headers": result.headers,
             "zenrows_requested": requested,
         }
-    payload_error = _review_payload_error(data)
+    payload_error = _review_payload_error(data, page)
     if payload_error:
         return {
             "success": False,
@@ -299,12 +292,16 @@ def _zenrows_network_requested(result):
     return True
 
 
-def _review_payload_error(data):
+def _review_payload_error(data, expected_page=None):
     if not isinstance(data, dict):
         return "not_object"
     review = data.get("review")
     if not isinstance(review, dict):
         return "missing_review"
+    if expected_page is not None and review.get("page") is not None and str(review["page"]) != str(expected_page):
+        from .browser_recovery import enabled
+        if enabled():
+            return "review_page_mismatch"
     items = review.get("userReviews")
     if items is not None and not isinstance(items, list):
         return "invalid_user_reviews"

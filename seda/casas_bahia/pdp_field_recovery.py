@@ -1,4 +1,4 @@
-"""Paid Casas PDP recovery for missing safe fields and validated SKU values."""
+"""Casas PDP recovery for missing safe fields and validated SKU values."""
 
 import os
 
@@ -135,17 +135,7 @@ def fetch_pdp_fields_via_zenrows(
             last_error = "identity_unverified"
             continue
         identity_verified = True
-        safe_internal = detail.get("_casas_pdp_safe_recovery")
-        safe_internal = safe_internal if isinstance(safe_internal, dict) else {}
-        for field in requested:
-            if field == "sku":
-                value = _validated_sku(detail, line)
-            else:
-                value = detail.get(field) or safe_internal.get(field)
-            if value not in ("", None, [], {}) and field not in available:
-                available[field] = value
-                if field == "sku" and line == "TV":
-                    available[CASAS_TV_EXACT_MODELO_FIELD] = True
+        _collect_fields(available, detail, line, requested)
         if all(available.get(field) for field in requested):
             last_error = ""
             break
@@ -170,6 +160,31 @@ def fetch_pdp_fields_via_zenrows(
         "request_count": len(attempts),
         "attempts": attempts,
     }
+
+
+def extract_product_fields(html, product_url, line):
+    """Return only identity-verified, line-specific fields from one Casas PDP."""
+    detail = parse_detail(html, "Casas Bahia", "https://www.casasbahia.com.br", product_url)
+    if detail.get("_detail_identity_conflict") or detail.get("_detail_identity_verified") is not True:
+        return {"detail": {}, "error": "identity_unverified"}
+    available = {}
+    _collect_fields(available, detail, line, CASAS_ZENROWS_FIELD_MAP.get(line, ()))
+    return {"detail": available, "identity_verified": True,
+            "error": "" if available else "no_target_values"}
+
+
+def _collect_fields(available, detail, line, requested):
+    safe_internal = detail.get("_casas_pdp_safe_recovery")
+    safe_internal = safe_internal if isinstance(safe_internal, dict) else {}
+    for field in requested:
+        if field == "sku":
+            value = _validated_sku(detail, line)
+        else:
+            value = detail.get(field) or safe_internal.get(field)
+        if value not in ("", None, [], {}) and field not in available:
+            available[field] = value
+            if field == "sku" and line == "TV":
+                available[CASAS_TV_EXACT_MODELO_FIELD] = True
 
 
 def _all_safe_fields():

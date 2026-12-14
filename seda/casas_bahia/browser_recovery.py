@@ -89,6 +89,42 @@ def fetch(endpoint, *, params=None, method="GET", headers=None, body=None, label
         return result
 
 
+def fetch_product_html(url):
+    """Reuse the Mode 3 homepage without navigating away from the API session."""
+    from urllib.parse import urlsplit
+    from ._net import throttle
+    from ..transport import is_blocked_html
+    target = urlsplit(url)
+    if (not enabled() or target.scheme != "https" or target.netloc != "www.casasbahia.com.br"
+            or "/p/" not in target.path):
+        return {"error": "unsupported_product_url"}
+    with _LOCK:
+        session = _SESSION
+        if session is None or session.frame is None or session.start_error:
+            return {"error": "no_browser_session"}
+        if session.failures.get("pdp_html", 0) >= 3:
+            return {"error": "browser_recovery_circuit_open"}
+        try:
+            throttle("www.casasbahia.com.br")
+            result = session.browser.driver.execute_async_script("""
+                const [url, done] = arguments;
+                fetch(url, {mode: "same-origin", redirect: "error", signal: AbortSignal.timeout(15000)})
+                    .then(async r => done({status_code: r.status,
+                        text: r.status === 200 && r.headers.get("content-type")?.includes("text/html")
+                            ? await r.text() : ""}))
+                    .catch(() => done({error: "pdp_fetch_failed"}));
+            """, url)
+            if result.get("text") and not is_blocked_html(result["text"], result["status_code"]):
+                session.failures["pdp_html"] = 0
+                return result
+            result.pop("text", None)
+            result.setdefault("error", "pdp_html_unavailable")
+        except Exception as exc:
+            result = {"error": "pdp_" + type(exc).__name__}
+        session.failures["pdp_html"] = session.failures.get("pdp_html", 0) + 1
+        return result
+
+
 def close_browser():
     global _SESSION
     with _LOCK:
