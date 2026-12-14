@@ -364,7 +364,7 @@ class WorkerIntegratedDiagnosticsTests(unittest.TestCase):
             close = stack.enter_context(patch.object(listing_modes, "close_browsers", wraps=listing_modes.close_browsers))
             self.assertEqual(worker.run_steps([MAIN, TARGETS, BSR]), 0)
 
-            constructor.assert_called_once_with()
+            constructor.assert_called_once_with(start_minimized=True)
             browser.prepare_api.assert_called_once()
             close.assert_called_once_with()
             browser.close.assert_called_once_with()

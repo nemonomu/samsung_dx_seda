@@ -321,3 +321,81 @@ def test_pdp_browser_only_accepts_casas_and_bounds_failure(monkeypatch):
         result = recovery.fetch_product_html("https://www.casasbahia.com.br/a/p/123")
     assert result["error"] == "browser_recovery_circuit_open"
     assert driver.execute_async_script.call_count == 3
+
+
+@pytest.mark.parametrize("reason", ["redirect_loop", "access_denied"])
+def test_detail_home_failure_only_restarts_on_redirect(reason):
+    session = recovery._Session()
+    browsers = [Mock(), Mock()]
+    responses = [{"success": False, "error": reason}, {"success": True, "document_frame": {"id": "new"}}]
+    with patch("seda.casas_bahia.browser_probe_session.ProbeBrowserSession", side_effect=browsers) as factory, patch.object(
+        document, "_navigate", side_effect=responses), patch.object(recovery.time, "sleep"), patch.object(
+        browser_api, "_browser_fetch", return_value=({"status_code": 200}, {"id": 1})) as fetch:
+        result = session.fetch("test", {}, "GET", {}, None)
+        browsers[0].close.assert_called_once()
+        if reason == "redirect_loop":
+            assert result["success"] and factory.call_count == 2
+            assert fetch.call_args.args[-1] == {"id": "new"}
+        else:
+            assert result["error"] == reason and factory.call_count == 1
+            fetch.assert_not_called()
+
+
+def test_search_redirect_retry_keeps_previous_page_checks():
+    from seda.casas_bahia import search_fallback
+    session = search_fallback.SearchSession()
+    session.browser = Mock()
+    previous = session.browser
+    session.page_ids["tv"] = {"1": ["123"]}
+    with patch.object(session, "_listing", side_effect=[RuntimeError("net::ERR_TOO_MANY_REDIRECTS"),
+                                                       {"success": True}]), patch.object(
+        search_fallback, "ProbeBrowserSession") as factory:
+        assert session.listing(URL)["success"]
+        previous.close.assert_called_once()
+        factory.assert_called_once_with(start_minimized=True)
+        assert session.page_ids == {"tv": {"1": ["123"]}}
+    with patch.object(session, "_listing", side_effect=RuntimeError("net::ERR_TOO_MANY_REDIRECTS")) as again:
+        with pytest.raises(RuntimeError):
+            session.listing(URL)
+        again.assert_called_once()
+
+
+def test_review_cache_reuses_only_success_and_never_repeats_paid_cost(monkeypatch):
+    for name in ("PRODUCT_SOURCE", "FREIGHT", "PICKUP", "RECS"):
+        monkeypatch.setenv("SEDA_CASAS_BAHIA_" + name + "_API", "0")
+    cache = {}
+    row = {"retailer": "Casas Bahia", "retailer_product_id": "10", "product_url": URL}
+    success = {"success": True, "reviews": ["ok"], "summary": "summary",
+               "headers": {"X-Request-Cost": "10"}, "zenrows_requested": True}
+    first, second = dict(row), dict(row, seller_id="22")
+    with patch.object(review_api, "fetch_reviews", side_effect=[{"success": False}, success, success, success]) as fetch:
+        _merge_casas_bahia_apis(dict(row), review_cache=cache)
+        _merge_casas_bahia_apis(first, review_cache=cache)
+        _merge_casas_bahia_apis(second, review_cache=cache)
+        assert fetch.call_count == 2
+        assert first["detailed_review_content"] == second["detailed_review_content"]
+        assert "reviews_cost:10" in first["parse_status"]
+        assert "reviews_cost" not in second["parse_status"] and "zenrows" not in second["parse_status"]
+        assert "casas_bahia_reviews_cache" in second["fetch_method"]
+        _merge_casas_bahia_apis(dict(row, retailer_product_id="11"), review_cache=cache)
+        _merge_casas_bahia_apis(dict(row, detailed_review_content=json.dumps(["old"] * 20)), review_cache=cache)
+        assert fetch.call_count == 4 and fetch.call_args.kwargs["limit"] == 1
+
+
+def test_rate_limit_waits_before_fallback_and_shares_pdp_pacing():
+    from seda.casas_bahia import _net
+    direct = Mock()
+    direct.get.return_value = Mock(status_code=429, headers={"Retry-After": "8"})
+    session = recovery._Session()
+    session.browser, session.frame = Mock(), {}
+    with patch.object(_net, "throttle") as pace, patch.object(review_api, "sleep_backoff") as wait, patch.object(
+        browser_api, "_browser_fetch", return_value=({"status_code": 503, "error": "unavailable"}, None)), patch.object(
+        _net, "sleep_backoff") as backoff:
+        assert not review_api._fetch_review_page_direct(direct, "10", 1, 20, 5)["success"]
+        wait.assert_called_once_with(0, retry_after=8)
+        direct.get.assert_called_once()
+        for _ in range(2):
+            session.fetch(detail_api.PRODUCT_SOURCE_URL, {}, "GET", {}, None)
+        assert [c.args[0] for c in backoff.call_args_list] == [0, 1]
+        assert pace.call_count == 3
+        assert all((c.args or (c.kwargs["host"],))[0] == "cb_pdp" for c in pace.call_args_list)

@@ -5,7 +5,7 @@ from urllib.parse import urlencode, urlsplit
 
 import requests
 
-from ._net import request_with_retry
+from ._net import RETRYABLE_STATUS, request_with_retry, retry_after_seconds, sleep_backoff
 
 
 REVIEWS_URL = "https://pdp-api.casasbahia.com.br/api/v3/reviews/product/{product_id}/source/CB"
@@ -175,7 +175,10 @@ def _fetch_review_page_direct(session, product_id, page, page_size, timeout):
                 headers=_headers(),
                 timeout=timeout,
             )
-        response = request() if enabled() else request_with_retry(request, throttle_host="cb_pdp")
+        mode3 = enabled()
+        response = request_with_retry(request, retries=0 if mode3 else None, throttle_host="cb_pdp")
+        if mode3 and response.status_code in RETRYABLE_STATUS:
+            sleep_backoff(0, retry_after=retry_after_seconds(response))
     except Exception as exc:
         return {
             "success": False,

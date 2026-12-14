@@ -139,3 +139,19 @@ def test_only_listing_factory_opts_in_and_default_keeps_detail_policy():
         session = api._APISession()
         session._bootstrap(URL, 45)
     browser.prepare_api.assert_called_once_with(URL, timeout=45)
+
+
+@pytest.mark.parametrize("repeat", [False, True])
+def test_redirect_loop_retries_once_and_rechecks_home_and_listing(repeat):
+    browsers = session_with_browsers()
+    loop = dict(reply(0), error="redirect_loop")
+    with patch.object(api, "ProbeBrowserSession", side_effect=browsers) as factory, \
+            patch.object(document, "_navigate", side_effect=[reply(), loop, reply(), loop if repeat else reply()]) as nav, \
+            patch.object(document.time, "sleep"):
+        session = api._APISession(listing_recovery=True)
+        result = document.prepare(session.browser, URL, restart_browser=session._restart_browser)
+        assert result["success"] is (not repeat)
+        assert result["document_navigations"] == 4
+        assert factory.call_count == 2 and all(call.kwargs["start_minimized"] for call in factory.call_args_list)
+        browsers[0].close.assert_called_once()
+        assert [call.args[1] for call in nav.call_args_list] == [document.HOME_URL, URL] * 2

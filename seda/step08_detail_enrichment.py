@@ -939,7 +939,7 @@ def _backfill_casas_listing_prices(
     return rows
 
 
-def _merge_casas_bahia_apis(row, *, trace_rows=None, row_index=0, price_cache=None, price_fetcher=None):
+def _merge_casas_bahia_apis(row, *, trace_rows=None, row_index=0, price_cache=None, price_fetcher=None, review_cache=None):
     if row.get("retailer") != "Casas Bahia":
         return
     _clear_legacy_casas_recommendation_default(row)
@@ -1092,7 +1092,16 @@ def _merge_casas_bahia_apis(row, *, trace_rows=None, row_index=0, price_cache=No
         from .casas_bahia.review_api import fetch_reviews
 
         kwargs = {"limit": 1} if mode3_recovery() and enough_reviews else {}
-        result = fetch_reviews(product_id, referer_url=row.get("product_url", ""), **kwargs)
+        # Reviews are product-level. A summary-only lookup must not satisfy a full request.
+        cache_key = (str(product_id), kwargs.get("limit"))
+        cacheable = mode3 and review_cache is not None and str(product_id or "").isdigit()
+        if cacheable and cache_key in review_cache:
+            result = review_cache[cache_key]
+        else:
+            result = fetch_reviews(product_id, referer_url=row.get("product_url", ""), **kwargs)
+            if cacheable and result.get("success") and (result.get("reviews") or result.get("summary")):
+                review_cache[cache_key] = dict(result, method="casas_bahia_reviews_cache",
+                                               headers={}, zenrows_requested=False)
     except Exception as exc:
         row["parse_status"] = _append_token(row.get("parse_status", ""), f"reviews_api_error:{type(exc).__name__}")
         return
@@ -3712,6 +3721,7 @@ def _run_detail_main(root, *, is_worker):
     row_index_offset = skip if is_worker else len(enriched)
     checkpoint_every = int(os.getenv("SEDA_DETAIL_CHECKPOINT_EVERY", "25"))
     fallback_fetch = os.getenv("SEDA_DETAIL_FALLBACK_FETCH", "1").lower() not in {"0", "false", "no", "n"}
+    mode3_review_cache = {}
     mode3_price_cache = {}
     mode3_price_fetcher = None
     if (os.getenv("SEDA_CASAS_BAHIA_LISTING_MODE", "").strip() == "3"
@@ -3838,7 +3848,8 @@ def _run_detail_main(root, *, is_worker):
             _merge_casas_bahia_apis(
                 row, trace_rows=subcall_trace_rows, row_index=index,
                 price_cache=mode11_price_cache if mode11 else mode3_price_cache,
-                **({"price_fetcher": mode3_price_fetcher} if mode3_price_fetcher is not None else {}),
+                **({"price_fetcher": mode3_price_fetcher, "review_cache": mode3_review_cache}
+                   if mode3_price_fetcher is not None else {}),
             )
         else:
             _merge_casas_bahia_apis(row)

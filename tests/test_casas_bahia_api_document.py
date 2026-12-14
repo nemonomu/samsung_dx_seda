@@ -93,6 +93,40 @@ class PreparationTests(unittest.TestCase):
         result = preparation._navigate(driver, URL, browser_listing._request_identity(URL))
         return result, driver
 
+    def test_explicit_browser_errors_are_not_valid_documents(self):
+        for html, reason in [
+            ("<title>Access Denied</title>", "access_denied"),
+            ("<h1>Acesso negado</h1>", "access_denied"),
+            ("ERR_TOO_MANY_REDIRECTS", "redirect_loop"),
+        ]:
+            result, _ = self.navigate({"body": html})
+            self.assertFalse(result["success"])
+            self.assertEqual(result["status_code"], 200)
+            self.assertEqual(result["error"], reason)
+        result, _ = self.navigate({"body": "<div>Accept cookies</div>" + root_document()})
+        self.assertTrue(result["success"])
+
+    def test_redirect_network_error_must_belong_to_top_document(self):
+        for frame, is_loop in [("top", True), ("child", False)]:
+            driver = FakeDriver([])
+            events = [
+                {"method": "Network.requestWillBeSent", "params": {
+                    "type": "Document", "requestId": "request", "frameId": frame}},
+                {"method": "Network.loadingFailed", "params": {
+                    "requestId": "request", "errorText": "net::ERR_TOO_MANY_REDIRECTS"}},
+            ]
+            logs = [{"message": json.dumps({"message": event})} for event in events]
+            with patch.object(driver, "get", side_effect=lambda url: setattr(driver, "logs", logs)):
+                result = preparation._navigate(driver, URL, browser_listing._request_identity(URL))
+            self.assertEqual(result["error"] == "redirect_loop", is_loop)
+
+    def test_redirect_exception_is_redacted(self):
+        driver = FakeDriver([])
+        with patch.object(driver, "get", side_effect=RuntimeError("net::ERR_TOO_MANY_REDIRECTS private-value")):
+            result = preparation._navigate(driver, URL, browser_listing._request_identity(URL))
+        self.assertEqual(result["error"], "redirect_loop")
+        self.assertNotIn("private-value", str(result))
+
     def test_homepage_then_listing_without_any_price_response(self):
         driver = FakeDriver([{"body": HOME}, {"body": root_document()}])
         browser = ProbeBrowserSession()

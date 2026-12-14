@@ -12,6 +12,8 @@ from seda.common.chrome_cdp import ensure_chrome_cdp, ensure_playwright_temp_dir
 from seda.detail_publish import detail_consumer_guard
 from seda.step00_config import run_root
 
+from .browser_api_document import navigation_error
+from .browser_recovery import enabled as mode3_enabled
 from .detail_api import _freight_detail, _is_freight_calculation_error
 from .diagnostics import Span, trace
 
@@ -63,10 +65,34 @@ async def run(args):
         browser = await p.chromium.connect_over_cdp(args.cdp_url)
         context = browser.contexts[0] if browser.contexts else await browser.new_context(locale="pt-BR")
         page = await context.new_page()
+        isolated = None
+
+        async def fresh_page():
+            nonlocal isolated
+            isolated = await browser.new_context(locale="pt-BR")
+            stats["redirect_session_retry"] += 1
+            return await isolated.new_page()
+
+        initial_page = page
         try:
-            await page.goto(args.warmup_url, wait_until="domcontentloaded", timeout=args.timeout_ms)
-            await page.wait_for_timeout(args.wait_ms)
-            if not args.native_only:
+            warmup_ready = False
+            for attempt in range(2):
+                try:
+                    await page.goto(args.warmup_url, wait_until="domcontentloaded", timeout=args.timeout_ms)
+                    await page.wait_for_timeout(args.wait_ms)
+                    warmup_ready = True
+                    break
+                except Exception as exc:
+                    if not mode3_enabled() or navigation_error(exc) != "redirect_loop":
+                        raise
+                    if not attempt:
+                        page = await fresh_page()
+                    elif args.native_fallback:
+                        stats["warmup_redirect_loop"] += 1
+                        print("[casas_freight_cdp] warmup redirect_loop; using native product pages", flush=True)
+                    else:
+                        raise
+            if warmup_ready and not args.native_only:
                 for offset in range(0, len(targets), args.batch_size):
                     batch = targets[offset : offset + args.batch_size]
                     result = await _fetch_batch(page, batch, args)
@@ -110,9 +136,12 @@ async def run(args):
                             pass
                 native_targets = [target for target in native_targets if target['row_index'] not in terminal_404]
                 if native_targets:
-                    await _native_backfill(page, rows, native_targets, args, stats, errors)
+                    await _native_backfill(page, rows, native_targets, args, stats, errors,
+                                           fresh_page=fresh_page if isolated is None and mode3_enabled() else None)
         finally:
-            await page.close()
+            if isolated is not None:
+                await isolated.close()
+            await initial_page.close()
             if args.close_browser or (not args.no_auto_start_cdp and not args.keep_browser):
                 try:
                     await browser.close()
@@ -133,13 +162,26 @@ async def run(args):
     return manifest
 
 
-async def _native_backfill(page, rows, targets, args, stats, errors):
+async def _native_backfill(page, rows, targets, args, stats, errors, *, fresh_page=None):
     total = len(targets)
     if args.native_limit:
         targets = targets[: args.native_limit]
         total = len(targets)
     for position, target in enumerate(targets, start=1):
+        started = asyncio.get_running_loop().time()
         item = await _native_freight_item(page, target, args)
+        if item.get("reason") == "redirect_loop" and fresh_page is not None:
+            # One private context for the batch, within the original item budget.
+            deadline = started + max(1, int(getattr(args, "native_total_timeout_ms", 40000))) / 1000
+            try:
+                async with asyncio.timeout_at(deadline):
+                    page = await fresh_page()
+                    item = await _native_freight_item(page, target, args)
+            except TimeoutError:
+                item.update(reason="budget_exceeded", error="budget_exceeded")
+            except Exception as exc:
+                item.update(reason="redirect_retry_failed", error="redirect_retry_" + type(exc).__name__)
+            fresh_page = None
         row = rows[target["row_index"]]
         had_cdp_failure = "freight_cdp_failed:" in str(row.get("parse_status") or "")
         updated_before = stats['updated']
@@ -184,6 +226,10 @@ async def _native_freight_item(page, target, args):
                         if attempt == 0 and item.get('status') in {429, 500, 502, 503, 504}:
                             span.update(reason='transient_http')
                     except Exception as exc:
+                        reason = navigation_error(exc) if mode3_enabled() else ""
+                        if reason:
+                            span.update(reason=reason, success=False)
+                            return {**failure, "error": reason, "reason": reason}
                         reason = 'retry_timeout' if 'timeout' in type(exc).__name__.lower() else 'retry_exception'
                         span.update(reason=reason, exception_type=type(exc).__name__, success=False)
                         failure.update(reason=reason, error=reason)
@@ -213,7 +259,13 @@ async def _native_attempt(page, target, args, expected, *, manual):
     try:
         url = target['product_url'] if manual else _frete_url(target['product_url'], args.zipcode)
         with Span('native_navigation'):
-            await page.goto(url, wait_until='domcontentloaded', timeout=args.timeout_ms)
+            document = await page.goto(url, wait_until='domcontentloaded', timeout=args.timeout_ms)
+        if mode3_enabled() and document is not None and not pending.done():
+            reason = "access_denied" if document.status in (401, 403) else navigation_error(await page.title())
+            if reason and not pending.done():
+                return {**{key: target.get(key) for key in ('row_index', 'sku_id', 'seller_id')},
+                        'status': document.status, 'ok': False, 'reason': reason, 'error': reason,
+                        'content_type': '', 'text': ''}
         if await _native_out_of_stock(page, target):
             return {**{key: target.get(key) for key in ('row_index', 'sku_id', 'seller_id')},
                     'status': 0, 'ok': False, 'skipped': True, 'reason': 'out_of_stock',

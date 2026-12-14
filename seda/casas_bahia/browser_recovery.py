@@ -25,26 +25,38 @@ class _Session:
             browser.close()
 
     def fetch(self, endpoint, params, method, headers, body, label="api"):
-        from . import browser_api as api, browser_api_document as document
+        from . import browser_api as api, browser_api_document as document, _net
         from .browser_probe_session import ProbeBrowserSession
 
         if self.start_error or self.failures.get(label, 0) >= 3:
             return {"success": False, "error": self.start_error or "browser_recovery_circuit_open"}
         try:
             if self.browser is None:
-                self.browser = ProbeBrowserSession()
-                print("[seda] casas mode=3 recovery stage=browser_start", flush=True)
-                self.browser.start()
-                prepared = document._navigate(self.browser.driver, document.HOME_URL, None)
-                if not prepared.get("success"):
-                    self.start_error = "recovery_homepage_failed"
-                    return {"success": False, "error": self.start_error}
+                for attempt in range(2):
+                    self.browser = ProbeBrowserSession(start_minimized=True)
+                    print("[seda] casas mode=3 recovery stage=browser_start", flush=True)
+                    self.browser.start()
+                    prepared = document._navigate(self.browser.driver, document.HOME_URL, None)
+                    if prepared.get("success"):
+                        break
+                    reason = prepared.get("error", "recovery_homepage_failed")
+                    if reason != "redirect_loop" or attempt:
+                        self.start_error = reason
+                        self.close()
+                        return {"success": False, "error": reason, "status_code": prepared.get("status_code", 0)}
+                    print("[seda] casas mode=3 recovery redirect_loop restarting_owned_browser_once", flush=True)
+                    self.close()
                 self.frame = prepared["document_frame"]
                 time.sleep(5)
+            from urllib.parse import urlsplit
+            host = urlsplit(endpoint).hostname
+            _net.throttle("cb_pdp" if host == "pdp-api.casasbahia.com.br" else host)
             result, data = api._browser_fetch(
                 self.browser.driver, endpoint, params, method, headers, body, 25, self.frame)
             ok = result.get("status_code") == 200 and not result.get("error") and isinstance(data, dict)
             self.failures[label] = 0 if ok else self.failures.get(label, 0) + 1
+            if result.get("status_code") in _net.RETRYABLE_STATUS:
+                _net.sleep_backoff(self.failures[label] - 1)
             return {"success": ok, "data": data if ok else None,
                     "status_code": result.get("status_code", 0),
                     "error": "" if ok else result.get("error", "browser_api_failed"), "headers": {}}

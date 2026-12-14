@@ -28,17 +28,30 @@ def _wait(call, accept, seconds):
             value = call()
             if accept(value):
                 return value
-        except Exception:
-            pass
+        except Exception as exc:
+            reason = document.navigation_error(exc)
+            if reason:
+                raise browser_listing.EvidenceError(reason) from None
+            if isinstance(exc, browser_listing.EvidenceError) and str(exc) in {"redirect_loop", "access_denied"}:
+                raise
         if time.monotonic() >= deadline:
             raise browser_listing.EvidenceError('search_page_not_ready')
         time.sleep(0.5)
+
+
+def _check_error_page(driver):
+    error = document.navigation_error(driver.title)
+    if not error and driver.current_url.startswith("chrome-error://"):
+        error = document.navigation_error(driver.page_source[-16384:])
+    if error:
+        raise browser_listing.EvidenceError(error)
 
 
 class SearchSession:
     def __init__(self):
         self.browser = ProbeBrowserSession(start_minimized=True)
         self.ready = False
+        self.redirect_retried = False
         self.page_ids = {}
         self.status_code = 0
 
@@ -75,7 +88,7 @@ class SearchSession:
         self.pace()
         home = document._navigate(driver, document.HOME_URL, None)
         if not home['success']:
-            raise browser_listing.EvidenceError('search_homepage_unavailable')
+            raise browser_listing.EvidenceError(home.get('error') or 'search_homepage_unavailable')
         term = casas_bahia_search_term()
         for _ in range(3):
             field = _wait(lambda: driver.find_element(By.CSS_SELECTOR, SEARCH_INPUT),
@@ -92,6 +105,7 @@ class SearchSession:
         driver.get_log('performance')
         button.click()
         def matching_page():
+            _check_error_page(driver)
             requested = browser_listing._request_identity(driver.current_url)
             slug = unquote(requested[0]).strip('/').removesuffix('/b')
             if slug not in casas_bahia_listing_slugs() or requested[1:] != ('1', ''):
@@ -103,6 +117,20 @@ class SearchSession:
         self.ready = True
 
     def listing(self, url):
+        try:
+            return self._listing(url)
+        except Exception as exc:
+            reason = str(exc) if isinstance(exc, browser_listing.EvidenceError) else document.navigation_error(exc)
+            if self.redirect_retried or reason != "redirect_loop":
+                raise
+            self.redirect_retried = True
+            self.close()
+            self.browser = ProbeBrowserSession(start_minimized=True)
+            self.ready = False
+            self.status_code = 0
+            return self._listing(url)
+
+    def _listing(self, url):
         self.prepare()
         driver = self.browser.driver
         requested = browser_listing._request_identity(url)
@@ -112,6 +140,7 @@ class SearchSession:
             driver.get_log('performance')
             driver.get(url)
         def capture():
+            _check_error_page(driver)
             if not browser_listing._document_matches(driver.current_url, requested):
                 raise browser_listing.EvidenceError('requested_page_mismatch')
             raw = driver.page_source

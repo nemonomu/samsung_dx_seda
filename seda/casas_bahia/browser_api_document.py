@@ -5,6 +5,7 @@ collector still validates every returned product/SKU/seller/price before saving.
 """
 
 import json
+import re
 import time
 from urllib.parse import urlsplit
 
@@ -110,9 +111,23 @@ def _matches(url, requested):
     return parsed.scheme == "https" and parsed.hostname in listing._HOSTS and parsed.path in {"", "/"}
 
 
+def navigation_error(text):
+    """Classify only explicit browser errors, never a normal cookie consent banner."""
+    sample = str(text or "")[:16384].casefold()
+    if ("err_too_many_redirects" in sample or "redirected you too many times" in sample
+            or "redirecionou você muitas vezes" in sample or "리디렉션한 횟수가 너무 많습니다" in sample):
+        return "redirect_loop"
+    if re.search(r"(?:^|<(?:title|h1)[^>]*>)\s*(?:access denied|acesso negado|acesso negado ao site)\s*(?:<|$)", sample):
+        return "access_denied"
+    return ""
+
+
 def _validate_document(raw, requested):
     from seda.parsers import extract_next_data, sku_from_url
 
+    error = navigation_error(raw)
+    if error:
+        raise listing.EvidenceError(error)
     payload = extract_next_data(raw)
     if not isinstance(payload, dict) or payload.get("page") in {"/_error", "/404", "/500"}:
         raise listing.EvidenceError("initial_page_not_verified")
@@ -159,9 +174,12 @@ def _navigate(driver, url, requested):
     driver.get_log("performance")
     prior = _frame(driver)
     started = time.monotonic()
+    navigation_failure = ""
+    top_requests = set()
     try:
         driver.get(url)
     except Exception as exc:
+        navigation_failure = navigation_error(exc)
         trace["navigation_raised"] = True
         trace["navigation_timeout"] = type(exc).__name__ == "TimeoutException"
     trace["navigation_seconds"] = round(time.monotonic() - started, 3)
@@ -174,6 +192,14 @@ def _navigate(driver, url, requested):
                 message = json.loads(entry["message"])["message"]
                 if isinstance(message, dict):
                     messages.append(message)
+                    params = message.get("params") or {}
+                    if (message.get("method") == "Network.requestWillBeSent" and params.get("requestId")
+                            and params.get("type") == "Document" and params.get("frameId") == prior.get("id")):
+                        top_requests.add(params["requestId"])
+                    if (message.get("method") == "Network.loadingFailed"
+                            and params.get("requestId") in top_requests
+                            and params.get("errorText") == "net::ERR_TOO_MANY_REDIRECTS"):
+                        navigation_failure = "redirect_loop"
             except (KeyError, TypeError, ValueError):
                 continue
         frame = _frame(driver)
@@ -215,7 +241,14 @@ def _navigate(driver, url, requested):
                         failure = str(exc)
                     except Exception as exc:
                         failure = "response_validation_" + type(exc).__name__
-        if time.monotonic() >= deadline:
+        if (not navigation_failure and frame.get("loaderId") != prior.get("loaderId")
+                and frame.get("url", "").startswith("chrome-error://")):
+            try:
+                navigation_failure = navigation_error(driver.page_source[-16384:])
+            except Exception:
+                pass
+        if navigation_failure or failure in {"access_denied", "redirect_loop"} or time.monotonic() >= deadline:
+            failure = navigation_failure or failure
             trace["error"] = failure
             _failure_diagnostics(driver, trace, messages, frame, prior, requested)
             return {"success": False, "status_code": trace["status_code"], "error": failure, "trace": [trace]}
@@ -261,7 +294,18 @@ def _fresh_listing_recovery(url, requested, trace, restart_browser):
 
 
 def prepare(browser, url, *, restart_browser=None):
-    """Keep legacy retries unless the listing caller opts into fresh Chrome."""
+    """Only a confirmed redirect loop gets one clean, owned session."""
+    result = _prepare(browser, url, restart_browser)
+    if (restart_browser is None or result.get("error") != "redirect_loop"
+            or any(item.get("status_code") == 403 for item in result["trace"])):
+        return result
+    _notice("[seda] casas_bahia mode=3 redirect_loop restarting_owned_browser_once")
+    retry = _prepare(restart_browser(), url, restart_browser)
+    trace = result["trace"] + retry["trace"]
+    return dict(retry, trace=trace, document_navigations=len(trace))
+
+
+def _prepare(browser, url, restart_browser):
     requested = listing._request_identity(url)
     browser.start()
     trace = []

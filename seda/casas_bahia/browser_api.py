@@ -252,7 +252,7 @@ def _parser_context(data, requested):
 
 class _APISession:
     def __init__(self, *, listing_recovery=False):
-        self.browser = ProbeBrowserSession()
+        self.browser = ProbeBrowserSession(start_minimized=True)
         self.listing_recovery = listing_recovery
         self.request_session_id = str(uuid.uuid4())
         self.last_search_finished = None
@@ -271,7 +271,7 @@ class _APISession:
 
     def _restart_browser(self):
         self.browser.close()
-        self.browser = ProbeBrowserSession()
+        self.browser = ProbeBrowserSession(start_minimized=True)
         return self.browser
 
     def _ssr_fallback(self, url, timeout, trace, *, recovery_pending=False):
@@ -363,7 +363,7 @@ class _APISession:
                 result = self.browser.prepare_api(url, timeout=45)
             item["status_code"] = int(_bounded_number(result.get("status_code"), 0, 0, 599))
             item["document_navigations"] = int(_bounded_number(
-                result.get("document_navigations"), 0, 0, 7 if self.listing_recovery else 4))
+                result.get("document_navigations"), 0, 0, 9 if self.listing_recovery else 4))
             item["homepage_ready"] = result.get("homepage_ready") is True
             try:
                 from .listing_diagnostic_evidence import _trace_projection
