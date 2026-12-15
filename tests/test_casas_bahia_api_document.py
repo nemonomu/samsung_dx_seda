@@ -188,6 +188,48 @@ class PreparationTests(unittest.TestCase):
             with self.subTest(error=error), self.assertRaisesRegex(browser_listing.EvidenceError, error):
                 preparation._validate_document(root_document(raw), request)
 
+    def test_tv_search_click_supplies_document_without_second_url_navigation(self):
+        driver = FakeDriver([{"body": HOME}, {"body": root_document()}])
+        driver.title = "Home"
+        driver.current_url = preparation.HOME_URL
+        hidden, field, button = Mock(), Mock(), Mock()
+        hidden.is_displayed.return_value = False
+        self.mocks[0].side_effect = iter(range(100))
+        field.get_attribute.side_effect = ["", "TV"]
+        driver.find_elements = Mock(side_effect=[[hidden, field], [button]])
+        button.click.side_effect = lambda: driver.get(URL.split("?")[0])
+        with patch("seda.step00_config.casas_bahia_search_term", return_value="tv"):
+            result = preparation.prepare(SimpleNamespace(start=Mock(), driver=driver), URL,
+                                         restart_browser=Mock())
+        self.assertTrue(result["success"])
+        field.send_keys.assert_called_once_with("TV")
+        button.click.assert_called_once_with()
+        self.assertEqual([preparation.HOME_URL, URL.split("?")[0]], driver.visits)
+        self.assertEqual(2, result["document_navigations"])
+
+    def test_search_form_unavailable_vs_access_denied(self):
+        for reason in ("search_page_not_ready", "access_denied"):
+            driver = FakeDriver([{"body": HOME}, {"body": root_document()}])
+            with patch("seda.casas_bahia.search_fallback.submit_search",
+                       side_effect=browser_listing.EvidenceError(reason)):
+                result = preparation.prepare(SimpleNamespace(start=Mock(), driver=driver), URL,
+                                             restart_browser=Mock())
+            if reason == "access_denied":
+                self.assertEqual([preparation.HOME_URL], driver.visits)
+                self.assertEqual(reason, result["error"])
+            else:
+                self.assertEqual([preparation.HOME_URL, URL], driver.visits)
+                self.assertTrue(result["success"])
+
+    def test_search_entry_not_used_for_other_pages_sorts_or_product_lines(self):
+        for url in (URL.replace("page=1", "page=2"), URL + "&ordenacao=maisvendidos",
+                    URL.replace("/tv/", "/geladeira/")):
+            driver = FakeDriver([{"body": HOME}, {"status": 500}])
+            with patch("seda.casas_bahia.search_fallback.submit_search") as submit:
+                preparation.prepare(SimpleNamespace(start=Mock(), driver=driver), url, restart_browser=Mock())
+            submit.assert_not_called()
+            self.assertEqual([preparation.HOME_URL, url], driver.visits)
+
     def test_one_same_browser_403_retry_then_api_preparation_success(self):
         driver = FakeDriver([{"body": HOME}, {"status": 403}, {"body": root_document()}])
         browser = SimpleNamespace(start=Mock(), driver=driver)

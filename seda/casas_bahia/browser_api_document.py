@@ -166,7 +166,7 @@ def _validate_document(raw, requested):
     return len(products)
 
 
-def _navigate(driver, url, requested):
+def _navigate(driver, url, requested, *, via_search=False):
     """Accept only a completed, uncached response from the new top document."""
     trace = {"method": "uc_api", "stage": "bootstrap", "status_code": 0,
              "document_navigations": 1}
@@ -177,9 +177,26 @@ def _navigate(driver, url, requested):
     navigation_failure = ""
     top_requests = set()
     try:
-        driver.get(url)
+        if via_search:
+            from .search_fallback import submit_search
+
+            _notice("[seda] casas_bahia mode=3 listing_entry=homepage_search")
+            try:
+                submit_search(driver)
+            except Exception as exc:
+                # Fall back only if the form failed on the original home document.
+                current = _frame(driver)
+                if (str(exc) in {"access_denied", "redirect_loop"} or navigation_error(exc)
+                        or current.get("loaderId") != prior.get("loaderId")
+                        or not _matches(current.get("url", ""), None)):
+                    raise
+                _notice("[seda] casas_bahia mode=3 listing_entry=direct_url reason=form_unavailable")
+                driver.get(url)
+        else:
+            driver.get(url)
     except Exception as exc:
-        navigation_failure = navigation_error(exc)
+        navigation_failure = (str(exc) if isinstance(exc, listing.EvidenceError)
+                              and str(exc) in {"access_denied", "redirect_loop"} else navigation_error(exc))
         trace["navigation_raised"] = True
         trace["navigation_timeout"] = type(exc).__name__ == "TimeoutException"
     trace["navigation_seconds"] = round(time.monotonic() - started, 3)
@@ -323,7 +340,11 @@ def _prepare(browser, url, restart_browser):
     time.sleep(5)
     for attempt in (1, 2, 3):
         _notice(f"[seda] casas_bahia mode=3 api_document stage=listing attempt={attempt} start")
-        result = _navigate(browser.driver, url, requested)
+        # Only the TV MAIN entry has a verified homepage-search capture.
+        if restart_browser is not None and attempt == 1 and requested == ("/tv/b", "1", ""):
+            result = _navigate(browser.driver, url, requested, via_search=True)
+        else:
+            result = _navigate(browser.driver, url, requested)
         trace.extend(result["trace"])
         _notice(f"[seda] casas_bahia mode=3 api_document stage=listing status={result['status_code']} "
                 f"success={str(result['success']).lower()} error={result.get('error', 'none')}")

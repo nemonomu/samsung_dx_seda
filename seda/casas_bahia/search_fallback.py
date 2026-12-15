@@ -63,9 +63,41 @@ def _check_error_page(driver):
         raise browser_listing.EvidenceError(error)
 
 
+def submit_search(driver, before_click=None):
+    from selenium.webdriver.common.by import By
+    from seda.step00_config import casas_bahia_search_term
+
+    def visible(selector):
+        _check_error_page(driver)
+        return next((node for node in driver.find_elements(By.CSS_SELECTOR, selector)
+                     if node.is_displayed() and node.is_enabled()
+                     and node.value_of_css_property('pointer-events') != 'none'), None)
+
+    term = casas_bahia_search_term()
+    if term == 'tv':
+        term = 'TV'
+    for _ in range(3):
+        field = _wait(lambda: visible(SEARCH_INPUT), bool, 15)
+        field.clear()
+        field.send_keys(term)
+        try:
+            _wait(lambda: field.get_attribute('value'), lambda value: value == term, 3)
+            break
+        except browser_listing.EvidenceError as exc:
+            if str(exc) != 'search_page_not_ready':
+                raise
+    else:
+        raise browser_listing.EvidenceError('search_input_not_verified')
+    if before_click:
+        before_click()
+    button = _wait(lambda: visible(SEARCH_SUBMIT), bool, 15)
+    driver.get_log('performance')
+    button.click()
+
+
 class SearchSession:
     def __init__(self):
-        self.browser = ProbeBrowserSession(start_minimized=True)
+        self.browser = ProbeBrowserSession()
         self.ready = False
         self.redirect_retried = False
         self.page_ids = {}
@@ -96,8 +128,7 @@ class SearchSession:
     def prepare(self):
         if self.ready:
             return
-        from selenium.webdriver.common.by import By
-        from seda.step00_config import casas_bahia_search_term, casas_bahia_listing_slugs
+        from seda.step00_config import casas_bahia_listing_slugs
 
         self.status_code = 0
         self.browser.start()
@@ -107,21 +138,8 @@ class SearchSession:
         if not home['success']:
             self.status_code = home.get('status_code', 0)
             raise browser_listing.EvidenceError(home.get('error') or 'search_homepage_unavailable')
-        term = casas_bahia_search_term()
-        for _ in range(3):
-            field = _wait(lambda: driver.find_element(By.CSS_SELECTOR, SEARCH_INPUT),
-                          lambda node: node.is_displayed() and node.is_enabled(), 15)
-            field.clear()
-            field.send_keys(term)
-            if field.get_attribute('value') == term:
-                break
-        else:
-            raise browser_listing.EvidenceError('search_input_not_verified')
-        button = _wait(lambda: driver.find_element(By.CSS_SELECTOR, SEARCH_SUBMIT),
-                       lambda node: node.is_displayed() and node.is_enabled(), 15)
-        self.pace()
-        driver.get_log('performance')
-        button.click()
+        submit_search(driver, self.pace)
+
         def matching_page():
             _check_error_page(driver)
             requested = browser_listing._request_identity(driver.current_url)
@@ -156,7 +174,7 @@ class SearchSession:
                 raise
             self.redirect_retried = True
             self.close()
-            self.browser = ProbeBrowserSession(start_minimized=True)
+            self.browser = ProbeBrowserSession()
             self.ready = False
             self.status_code = 0
             return self._listing(url)

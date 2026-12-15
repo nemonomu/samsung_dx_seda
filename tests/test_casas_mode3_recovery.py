@@ -352,7 +352,7 @@ def test_search_redirect_retry_keeps_previous_page_checks():
         search_fallback, "ProbeBrowserSession") as factory:
         assert session.listing(URL)["success"]
         previous.close.assert_called_once()
-        factory.assert_called_once_with(start_minimized=True)
+        factory.assert_called_once_with()
         assert session.page_ids == {"tv": {"1": ["123"]}}
     with patch.object(session, "_listing", side_effect=RuntimeError("net::ERR_TOO_MANY_REDIRECTS")) as again:
         with pytest.raises(RuntimeError):
