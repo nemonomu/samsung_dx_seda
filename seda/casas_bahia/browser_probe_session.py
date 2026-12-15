@@ -13,6 +13,7 @@ import stat
 import subprocess
 import tempfile
 import time
+from urllib.error import URLError
 
 from . import browser_listing
 
@@ -27,7 +28,8 @@ def _timed_startup(stage, call, *args, **kwargs):
     try:
         result = call(*args, **kwargs)
     except Exception as exc:
-        print(f"[seda] casas_bahia mode=3 probe_browser stage={stage} error={type(exc).__name__} "
+        reason = f" reason={type(exc.reason).__name__}" if isinstance(exc, URLError) else ""
+        print(f"[seda] casas_bahia mode=3 probe_browser stage={stage} error={type(exc).__name__}{reason} "
               f"seconds={time.monotonic() - started:.3f}", flush=True)
         raise
     print(f"[seda] casas_bahia mode=3 probe_browser stage={stage} success=true "

@@ -3,6 +3,12 @@ setlocal
 cd /d "%~dp0"
 if exist "%~dp0.venv\Scripts\python.exe" set "PATH=%~dp0.venv\Scripts;%PATH%"
 
+rem Use this Python's CA bundle for urllib unless the operator supplied one.
+if not defined SSL_CERT_FILE (
+    for /f "delims=" %%I in ('python.exe -m certifi 2^>nul') do if exist "%%I" set "SSL_CERT_FILE=%%I"
+)
+if not defined SSL_CERT_FILE echo [SEDA] certifi unavailable, using system certificate defaults
+
 rem Route all three product lines to test tables, regardless of inherited settings.
 set "SEDA_DB_FINAL_TABLE_TV=public.casas_bahia_tv_retail_com_test"
 set "SEDA_DB_FINAL_TABLE_REF=public.casas_bahia_ref_retail_com_test"

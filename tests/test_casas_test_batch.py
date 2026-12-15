@@ -15,6 +15,25 @@ CMD = Path(r"C:\Windows\System32\cmd.exe")
 
 @unittest.skipUnless(os.name == "nt" and CMD.is_file(), "requires Windows CMD")
 class TestBatch(unittest.TestCase):
+    def test_batch_uses_active_python_ca_without_overriding_custom_ca(self):
+        import certifi
+
+        with tempfile.TemporaryDirectory() as directory:
+            temp = Path(directory)
+            shutil.copyfile(ROOT / "test.bat", temp / "test.bat")
+            (temp / "run_casas_bahia_tv_ref_ldy_full.bat").write_text(
+                '@echo off\nif not "%SSL_CERT_FILE%"=="%EXPECTED_CA%" exit /b 1\nexit /b 0\n',
+                encoding="ascii")
+            for override in ("", str(temp / "custom bundle.pem")):
+                env = {"SystemRoot": r"C:\Windows", "ComSpec": str(CMD),
+                       "PATH": str(Path(sys.executable).parent) + r";C:\Windows\System32",
+                       "EXPECTED_CA": override or certifi.where()}
+                if override:
+                    env["SSL_CERT_FILE"] = override
+                result = subprocess.run([str(CMD), "/d", "/c", "call test.bat"], cwd=temp,
+                                        env=env, capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_actual_batch_routes_all_lines_and_forwards_mode(self):
         with tempfile.TemporaryDirectory() as directory:
             temp = Path(directory)

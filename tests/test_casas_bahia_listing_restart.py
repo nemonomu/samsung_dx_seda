@@ -18,6 +18,22 @@ URL = "https://www.casasbahia.com.br/tv/b?page=1"
 FRAME = {"id": "top", "loaderId": "new"}
 
 
+def test_driver_url_error_logs_only_reason_type(capsys):
+    import ssl
+    import socket
+    from urllib.error import URLError
+    from seda.casas_bahia.browser_probe_session import _timed_startup
+
+    for kind in (ssl.SSLCertVerificationError, socket.gaierror, TimeoutError):
+        failure = URLError(kind("private details"))
+        with pytest.raises(URLError) as raised:
+            _timed_startup("driver_prepare", Mock(side_effect=failure))
+        assert raised.value is failure
+        log = capsys.readouterr().out
+        assert f"error=URLError reason={kind.__name__}" in log
+        assert "private details" not in log
+
+
 def reply(status=200):
     return {"success": status == 200, "status_code": status,
             "error": "" if status == 200 else "document_not_200",
