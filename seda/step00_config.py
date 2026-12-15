@@ -11,7 +11,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = PACKAGE_DIR.parent
-DEFAULT_RUNS_BASE = PACKAGE_DIR / "data"
+DEFAULT_RUNS_BASE = PACKAGE_DIR / "data" / "test" if os.getenv("SEDA_TEST_RUN") == "1" else PACKAGE_DIR / "data"
 DEFAULT_PRODUCT_LINE = "TV"
 DEFAULT_COUNTRY = "SEDA"
 DEFAULT_POSTAL_CODE = "01010-010"
@@ -100,6 +100,14 @@ def load_env(path=None):
 
 
 load_env()
+
+if os.getenv("SEDA_TEST_RUN") == "1":
+    for name in ("SEDA_FINAL_OUTPUT_CSV", "SEDA_FINAL_SOURCE_CSV", "SEDA_FINAL_MANIFEST_JSON", "SEDA_DB_LOAD_CSV"):
+        os.environ.pop(name, None)
+    for name in ("SEDA_DETAIL_TARGET_CSV", "SEDA_DETAIL_OUTPUT_CSV"):
+        value = os.environ.get(name)
+        if value and not Path(value).resolve().is_relative_to(DEFAULT_RUNS_BASE.resolve()):
+            os.environ.pop(name, None)
 
 
 @dataclass(frozen=True)
@@ -204,6 +212,10 @@ def run_root(run_date_value=None):
 
 def output_table():
     line = product_line()
+    if os.getenv("SEDA_TEST_RUN") == "1":
+        if line not in {"TV", "REF", "LDY"}:
+            raise ValueError("Unsupported product line for test run")
+        return f"public.casas_bahia_{line.lower()}_retail_com_test"
     specific = (
         os.getenv(f"SEDA_DB_FINAL_TABLE_{line}")
         or os.getenv(f"SEDA_OUTPUT_TABLE_{line}")

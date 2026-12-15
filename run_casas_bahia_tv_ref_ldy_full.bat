@@ -108,9 +108,11 @@ exit /b 1
 
 :run_tv_detail_resume
 setlocal
+set "SEDA_RESUME_BASE=%~dp0seda\data"
+if "%SEDA_TEST_RUN%"=="1" set "SEDA_RESUME_BASE=%~dp0seda\data\test"
 set "SEDA_DETAIL_SKIP=%SEDA_CASAS_BAHIA_RESUME_COUNT%"
-set "SEDA_DETAIL_TARGET_CSV=%~dp0seda\data\casas_bahia\tv\%SEDA_RUN_DATE%\output\seda_final_targets.csv"
-set "SEDA_DETAIL_OUTPUT_CSV=%~dp0seda\data\casas_bahia\tv\%SEDA_RUN_DATE%\output\final_output_enriched.csv"
+set "SEDA_DETAIL_TARGET_CSV=%SEDA_RESUME_BASE%\casas_bahia\tv\%SEDA_RUN_DATE%\output\seda_final_targets.csv"
+set "SEDA_DETAIL_OUTPUT_CSV=%SEDA_RESUME_BASE%\casas_bahia\tv\%SEDA_RUN_DATE%\output\final_output_enriched.csv"
 set "SEDA_CASAS_BAHIA_API_ENRICH=1"
 set "SEDA_CASAS_BAHIA_ZENROWS_FIELD_FALLBACK=0"
 set "SEDA_DETAIL_TRACE=1"
@@ -123,7 +125,7 @@ if not exist "%SEDA_DETAIL_OUTPUT_CSV%" (
     call :log "[SEDA] TV resume failed: original enriched CSV missing"
     endlocal & exit /b 1
 )
-if not exist "%~dp0seda\data\casas_bahia\tv\%SEDA_RUN_DATE%\detail\trace\subcall_trace.csv" (
+if not exist "%SEDA_RESUME_BASE%\casas_bahia\tv\%SEDA_RUN_DATE%\detail\trace\subcall_trace.csv" (
     call :log "[SEDA] TV resume failed: original subcall trace missing"
     endlocal & exit /b 1
 )
