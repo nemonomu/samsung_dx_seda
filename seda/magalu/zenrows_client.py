@@ -158,6 +158,19 @@ def api_key():
     return os.getenv("ZENROWS_API_KEY", "").strip()
 
 
+def _policy_error():
+    if not enabled():
+        return "zenrows_disabled"
+    if dry_run():
+        return "zenrows_dry_run"
+    return ""
+
+
+def preflight_error():
+    """Local configuration only. No provider call or credential validation."""
+    return _policy_error() or ("" if api_key() else "key_missing")
+
+
 def build_params(profile, extra=None):
     profile = profile or os.getenv("SEDA_ZENROWS_PROFILE", "auto_html")
     params = dict(PROFILE_PARAMS.get(profile, PROFILE_PARAMS["auto_html"]))
@@ -241,10 +254,9 @@ def _request_target(
     multiplier = estimated_multiplier(params)
     public_params = {key: value for key, value in params.items() if key != "apikey"}
 
-    if not enabled():
-        return ZenRowsResult(False, url, profile, error="zenrows_disabled", params=public_params, estimated_multiplier=multiplier)
-    if dry_run():
-        return ZenRowsResult(False, url, profile, error="zenrows_dry_run", params=public_params, estimated_multiplier=multiplier)
+    issue = _policy_error()
+    if issue:
+        return ZenRowsResult(False, url, profile, error=issue, params=public_params, estimated_multiplier=multiplier)
     key = api_key()
     if not key:
         return ZenRowsResult(False, url, profile, error="key_missing", params=public_params, estimated_multiplier=multiplier)

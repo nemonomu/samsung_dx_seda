@@ -198,6 +198,14 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual([200, 403, 200], [t["status_code"] for t in result["trace"]])
         browser.start.assert_called_once()
 
+    def test_completed_top_level_denial_does_not_poll_another_30_seconds(self):
+        result, _ = self.navigate({"status": 403})
+        self.assertEqual("document_not_200", result["error"])
+        self.mocks[1].assert_not_called()
+        result, _ = self.navigate({"status": 403, "completed": False})
+        self.assertFalse(result["success"])
+        self.assertTrue(self.mocks[1].called)
+
     def test_homepage_failure_never_opens_listing(self):
         driver = FakeDriver([{"status": 403}])
         result = preparation.prepare(SimpleNamespace(start=Mock(), driver=driver), URL)

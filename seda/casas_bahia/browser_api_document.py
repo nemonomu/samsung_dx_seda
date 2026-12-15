@@ -187,6 +187,7 @@ def _navigate(driver, url, requested):
     messages, bodies = [], {}
     failure = "missing_current_document"
     while True:
+        completed_denial = False
         for entry in driver.get_log("performance"):
             try:
                 message = json.loads(entry["message"])["message"]
@@ -221,6 +222,9 @@ def _navigate(driver, url, requested):
                     failure = "requested_page_mismatch"
                 elif trace["status_code"] != 200:
                     failure = "document_not_200"
+                    completed_denial = (trace["status_code"] == 403 and bool(request_id)
+                                        and request_id in completed and not response.get("fromDiskCache")
+                                        and not response.get("fromServiceWorker"))
                 elif response.get("fromDiskCache") or response.get("fromServiceWorker"):
                     failure = "cached_document_rejected"
                 elif request_id not in completed:
@@ -247,7 +251,7 @@ def _navigate(driver, url, requested):
                 navigation_failure = navigation_error(driver.page_source[-16384:])
             except Exception:
                 pass
-        if navigation_failure or failure in {"access_denied", "redirect_loop"} or time.monotonic() >= deadline:
+        if completed_denial or navigation_failure or failure in {"access_denied", "redirect_loop"} or time.monotonic() >= deadline:
             failure = navigation_failure or failure
             trace["error"] = failure
             _failure_diagnostics(driver, trace, messages, frame, prior, requested)

@@ -449,12 +449,38 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(3, fetch.call_count)
         self.assertEqual(2, result["trace"][-1]["attempt"])
 
-    def test_price_failure_retries_search_and_price_bounded(self):
-        bad = [self.good()[0], response(None, 403)]
-        with patch.object(api, "_browser_fetch", side_effect=bad * 3) as fetch:
+    def test_retry_price_only_with_same_validated_search(self):
+        search, price = self.good()
+        with patch.object(api, "_browser_fetch", side_effect=[search, response(None, 503), price]) as fetch:
             result = self.session.fetch(URL)
+        self.assertTrue(result["success"])
+        self.assertEqual(["GET", "POST", "POST"], [call.args[3] for call in fetch.call_args_list])
+        self.assertEqual(fetch.call_args_list[1].args[5], fetch.call_args_list[2].args[5])
+        self.assertTrue(result["trace"][-1]["search_reused"])
+        self.assertIn('"currentPrice": 900', result["text"])
+
+    def test_price_failure_retains_verified_rows_for_detail_without_cross_page_reuse(self):
+        from seda.parsers import parse_listing
+        failed = [self.good()[0]] + [response(None, 503)] * 3
+        with patch.object(api, "_browser_fetch", side_effect=failed + self.good(200, 20)) as fetch:
+            result = self.session.fetch(URL)
+            second = self.session.fetch(URL.replace("page=1", "page=2"))
+        self.assertTrue(result["success"])
+        self.assertEqual(["GET", "POST", "POST", "POST", "GET", "POST"],
+                         [call.args[3] for call in fetch.call_args_list])
+        row = parse_listing(result["text"], "Casas Bahia", "https://www.casasbahia.com.br", URL)[0]
+        self.assertEqual("", row["final_sku_price"])
+        self.assertIn("casas_mode3_price_pending", row["parse_status"])
+        self.assertTrue(row["product_url"].endswith("/p/100"))
+        self.assertEqual(503, result["trace"][-1]["price"]["status_code"])
+        self.assertTrue(second["success"])
+        self.assertIn('"currentPrice": 900', second["text"])
+
+    def test_repeated_page_cannot_be_admitted_as_pending(self):
+        with patch.object(api, "_browser_fetch", side_effect=self.good() + [self.good()[0]] + [response(None, 503)] * 3):
+            self.assertTrue(self.session.fetch(URL)["success"])
+            result = self.session.fetch(URL.replace("page=1", "page=2"))
         self.assertFalse(result["success"])
-        self.assertEqual(6, fetch.call_count)
 
     def test_wrong_price_identity_keeps_url_with_null_price(self):
         values = [self.good()[0], response({"Ofertas": [offer(sku=999)]})]

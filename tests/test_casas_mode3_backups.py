@@ -49,6 +49,67 @@ def test_listing_actual_mode_dispatch_order(monkeypatch, winning_route):
     assert calls == expected[winning_route]
 
 
+@pytest.mark.parametrize('reason', ['key_missing', 'zenrows_disabled', 'zenrows_dry_run'])
+def test_backup_logs_safe_status_and_stops_when_zenrows_unavailable(monkeypatch, capsys, reason):
+    session = SimpleNamespace(listing=Mock(side_effect=search_fallback.browser_listing.EvidenceError('access_denied')),
+                              status_code=403, pace=Mock(), page_ids={})
+    monkeypatch.setattr(search_fallback, 'SearchSession', lambda: session)
+    request = Mock(return_value=SimpleNamespace(success=False, status_code=0, error=reason))
+    monkeypatch.setattr(zenrows_client, 'request_url', request)
+    result = search_fallback.fetch_listing(TV_URL, primary=_blocked_result())
+    output = capsys.readouterr().out
+    assert not result['success'] and request.call_count == 1
+    assert 'backup=uc_search_ssr state=start' in output
+    assert 'backup=uc_search_ssr state=failure status=403 reason=access_denied' in output
+    assert 'backup=zenrows_premium_html state=start' in output
+    assert f'backup=zenrows_premium_html state=failure status=unknown reason={reason}' in output
+    assert TV_URL not in output
+
+
+def test_backup_logging_failure_does_not_change_recovery(monkeypatch):
+    session = SimpleNamespace(listing=Mock(side_effect=RuntimeError('private detail')), pace=Mock(), page_ids={})
+    monkeypatch.setattr(search_fallback, 'SearchSession', lambda: session)
+    request = Mock(return_value=SimpleNamespace(success=False, status_code=403, error='private detail'))
+    monkeypatch.setattr(zenrows_client, 'request_url', request)
+    monkeypatch.setattr('builtins.print', Mock(side_effect=OSError('closed output')))
+    result = search_fallback.fetch_listing(TV_URL, primary=_blocked_result())
+    assert not result['success'] and request.call_count == 2
+
+
+def test_zenrows_logs_success_only_after_valid_listing(monkeypatch, capsys):
+    session = SimpleNamespace(listing=Mock(side_effect=RuntimeError('private detail')), pace=Mock(), page_ids={})
+    monkeypatch.setattr(search_fallback, 'SearchSession', lambda: session)
+    monkeypatch.setattr(zenrows_client, 'request_url', lambda *a, **k: SimpleNamespace(
+        success=True, status_code=200, error='', text=_listing_html()))
+    monkeypatch.setattr(search_fallback, '_zenrows_listing_prices', lambda _: [])
+    result = search_fallback.fetch_listing(TV_URL, primary=_blocked_result())
+    output = capsys.readouterr().out
+    assert result['success']
+    assert 'backup=zenrows_premium_html state=success status=200' in output
+    assert 'private detail' not in output and TV_URL not in output
+
+
+def test_zenrows_rejected_200_logs_failure_and_known_status(monkeypatch, capsys):
+    session = SimpleNamespace(listing=Mock(side_effect=RuntimeError()), pace=Mock(), page_ids={})
+    monkeypatch.setattr(search_fallback, 'SearchSession', lambda: session)
+    monkeypatch.setattr(zenrows_client, 'request_url', lambda *a, **k: SimpleNamespace(
+        success=True, status_code=200, error='', text='<html>invalid</html>'))
+    result = search_fallback.fetch_listing(TV_URL, primary=_blocked_result())
+    output = capsys.readouterr().out
+    assert not result['success']
+    assert 'backup=zenrows_premium_html state=failure status=200' in output
+    assert 'backup=zenrows_pdp_js_full state=failure status=200' in output
+    assert 'state=success' not in output and TV_URL not in output
+
+
+def test_search_success_logs_status(monkeypatch, capsys):
+    session = SimpleNamespace(listing=lambda url: search_fallback.admit(_listing_html(), url, {}), page_ids={})
+    monkeypatch.setattr(search_fallback, 'SearchSession', lambda: session)
+    result = search_fallback.fetch_listing(TV_URL, primary=_blocked_result())
+    assert result['success']
+    assert 'backup=uc_search_ssr state=success status=200' in capsys.readouterr().out
+
+
 def test_backup_rejects_wrong_page_and_repeated_page():
     with pytest.raises(Exception, match='requested_page_mismatch'):
         search_fallback.admit(_listing_html(), TV_URL.replace('page=1','page=2'), {})
@@ -227,3 +288,31 @@ def test_mode3_listing_requests_sku_without_a_seller():
     assert ids == [{'idProduto': 87599435}, {'idProduto': 101}]
     assert skus == [{'idLojista': 10037, 'idSku': 201}, {'idSku': 1576385899}]
     assert price_api._price_items(products)[1] == [{'idLojista': 10037, 'idSku': 201}]
+
+
+@pytest.mark.parametrize("enabled,dry,expected", [
+    (False, False, "zenrows_disabled"),
+    (True, True, "zenrows_dry_run"),
+    (True, False, "key_missing"),
+])
+def test_preflight_matches_no_request_result(monkeypatch, enabled, dry, expected):
+    monkeypatch.setattr(zenrows_client, "enabled", lambda: enabled)
+    monkeypatch.setattr(zenrows_client, "dry_run", lambda: dry)
+    monkeypatch.setattr(zenrows_client, "api_key", lambda: None)
+    assert zenrows_client.preflight_error() == expected
+    assert zenrows_client.request_url(TV_URL, profile="premium_html").error == expected
+
+
+def test_denied_search_document_keeps_http_status_and_dom_reason(monkeypatch):
+    session = search_fallback.SearchSession()
+    error = search_fallback.browser_listing.EvidenceError
+    monkeypatch.setattr(search_fallback, "_wait", Mock(side_effect=error("access_denied")))
+
+    def observe():
+        session.status_code = 403
+        raise error("search_document_not_200")
+
+    monkeypatch.setattr(session, "observe_status", observe)
+    with pytest.raises(error, match="access_denied"):
+        session._wait_for_document(Mock(), 25)
+    assert session.status_code == 403

@@ -1,7 +1,7 @@
 """Offline listing-only browser recovery; no live Chrome, network, or waits."""
 import os
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import pytest
 
@@ -48,6 +48,7 @@ def test_listing_restarts_owned_browser_and_revalidates_homepage(fail_first_reco
         result = session._bootstrap(URL, 45)
         count = 3 if fail_first_recovery else 2
         assert factory.call_count == count
+        assert factory.call_args_list == [call()] * count
         assert session.browser is browsers[count - 1]
         assert session.document_frame == FRAME
         assert result["document_navigations"] == (7 if fail_first_recovery else 5)
@@ -152,6 +153,10 @@ def test_redirect_loop_retries_once_and_rechecks_home_and_listing(repeat):
         result = document.prepare(session.browser, URL, restart_browser=session._restart_browser)
         assert result["success"] is (not repeat)
         assert result["document_navigations"] == 4
-        assert factory.call_count == 2 and all(call.kwargs["start_minimized"] for call in factory.call_args_list)
+        assert factory.call_args_list == [call(), call()]
         browsers[0].close.assert_called_once()
         assert [call.args[1] for call in nav.call_args_list] == [document.HOME_URL, URL] * 2
+
+
+def test_probe_browser_defaults_to_normal_window():
+    assert ProbeBrowserSession().start_minimized is False

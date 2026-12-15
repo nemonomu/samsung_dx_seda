@@ -15,6 +15,22 @@ _SESSION = None
 _LAST_REQUEST = 0
 
 
+def _log_backup(method, state, status=None, reason=None):
+    try:
+        status = str(status) if type(status) is int and 100 <= status <= 599 else 'unknown'
+        if isinstance(reason, browser_listing.EvidenceError):
+            safe = {'redirect_loop', 'access_denied', 'search_page_not_ready', 'search_document_not_200',
+                    'search_input_not_verified', 'document_not_200', 'requested_page_mismatch',
+                    'search_homepage_unavailable', 'earlier_page_repeated_for_other_page'}
+            reason = str(reason) if str(reason) in safe else 'failed'
+        elif reason not in {'key_missing', 'zenrows_disabled', 'zenrows_dry_run', 'failed', None}:
+            reason = 'failed'
+        suffix = f' reason={reason}' if reason else ''
+        print(f'[seda] casas mode=3 backup={method} state={state} status={status}{suffix}', flush=True)
+    except Exception:
+        pass
+
+
 def pace():
     global _LAST_REQUEST
     time.sleep(max(0, 10 - (time.monotonic() - _LAST_REQUEST)))
@@ -83,11 +99,13 @@ class SearchSession:
         from selenium.webdriver.common.by import By
         from seda.step00_config import casas_bahia_search_term, casas_bahia_listing_slugs
 
+        self.status_code = 0
         self.browser.start()
         driver = self.browser.driver
         self.pace()
         home = document._navigate(driver, document.HOME_URL, None)
         if not home['success']:
+            self.status_code = home.get('status_code', 0)
             raise browser_listing.EvidenceError(home.get('error') or 'search_homepage_unavailable')
         term = casas_bahia_search_term()
         for _ in range(3):
@@ -112,9 +130,22 @@ class SearchSession:
                 return False
             document._validate_document(driver.page_source, requested)
             return driver.execute_script('return document.readyState') == 'complete'
-        _wait(matching_page, bool, 40)
-        self.observe_status()
+        self._wait_for_document(matching_page, 40)
         self.ready = True
+
+    def _wait_for_document(self, capture, timeout):
+        try:
+            raw = _wait(capture, bool, timeout)
+        except Exception:
+            # A rejected document cannot pass DOM validation. Still collect its
+            # status, without replacing the original error on a broken driver.
+            try:
+                self.observe_status()
+            except Exception:
+                pass
+            raise
+        self.observe_status()
+        return raw
 
     def listing(self, url):
         try:
@@ -146,8 +177,7 @@ class SearchSession:
             raw = driver.page_source
             document._validate_document(raw, requested)
             return raw
-        raw = _wait(capture, bool, 25)
-        self.observe_status()
+        raw = self._wait_for_document(capture, 25)
         prices = self.listing_prices(raw)
         return dict(admit(raw, url, self.page_ids, prices), status_code=self.status_code)
 
@@ -235,19 +265,27 @@ def fetch_listing(url, timeout=None, *, primary):
     if browser_api._SESSION is not None:
         for key, pages in browser_api._SESSION.page_ids.items():
             _SESSION.page_ids.setdefault(key, {}).update(deepcopy(pages))
+    _log_backup('uc_search_ssr', 'start')
     try:
         result = _SESSION.listing(url)
         result['method'] = 'uc_search_ssr'
         result['trace'] = trace + [{'method': 'uc_search_ssr', 'status_code': result['status_code'], 'success': True}]
+        _log_backup('uc_search_ssr', 'success', result.get('status_code'))
         return result
     except Exception as exc:
-        trace.append({'method': 'uc_search_ssr', 'error': browser_api._safe_error(exc), 'success': False})
+        _log_backup('uc_search_ssr', 'failure', getattr(_SESSION, 'status_code', None),
+                    exc if isinstance(exc, browser_listing.EvidenceError) else 'failed')
+        trace.append({'method': 'uc_search_ssr', 'status_code': getattr(_SESSION, 'status_code', 0),
+                      'error': browser_api._safe_error(exc), 'success': False})
     from seda.magalu.zenrows_client import request_url
     # The centralized client enforces enabled/dry-run/key and Brazil policy.
     for profile in ('premium_html', 'pdp_js_full'):
+        _log_backup('zenrows_' + profile, 'start')
+        status = None
         try:
             _SESSION.pace()
             response = request_url(url, profile=profile, timeout=timeout or 45)
+            status = response.status_code
             item = {'method': 'zenrows_listing', 'profile': profile, 'status_code': response.status_code}
             trace.append(item)
             if response.success:
@@ -255,11 +293,15 @@ def fetch_listing(url, timeout=None, *, primary):
                 prices = _zenrows_listing_prices(response.text)
                 if prices:
                     result = admit(response.text, url, _SESSION.page_ids, prices)
+                _log_backup('zenrows_' + profile, 'success', response.status_code)
                 return dict(result, method='zenrows_listing', status_code=response.status_code, trace=trace)
             item['error'] = response.error
+            reason = response.error if response.error in {'key_missing', 'zenrows_disabled', 'zenrows_dry_run'} else 'failed'
+            _log_backup('zenrows_' + profile, 'failure', response.status_code, reason)
             if response.error in {'key_missing', 'zenrows_disabled', 'zenrows_dry_run'}:
                 break
         except Exception as exc:
+            _log_backup('zenrows_' + profile, 'failure', status)
             trace.append({'method': 'zenrows_listing', 'profile': profile, 'error': browser_api._safe_error(exc)})
     return {'success': False, 'text': '', 'status_code': 0, 'method': 'mode3_backups',
             'error': 'listing_backups_exhausted', 'trace': trace}

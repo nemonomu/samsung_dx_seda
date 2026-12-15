@@ -252,7 +252,7 @@ def _parser_context(data, requested):
 
 class _APISession:
     def __init__(self, *, listing_recovery=False):
-        self.browser = ProbeBrowserSession(start_minimized=True)
+        self.browser = ProbeBrowserSession()
         self.listing_recovery = listing_recovery
         self.request_session_id = str(uuid.uuid4())
         self.last_search_finished = None
@@ -271,7 +271,7 @@ class _APISession:
 
     def _restart_browser(self):
         self.browser.close()
-        self.browser = ProbeBrowserSession(start_minimized=True)
+        self.browser = ProbeBrowserSession()
         return self.browser
 
     def _ssr_fallback(self, url, timeout, trace, *, recovery_pending=False):
@@ -429,6 +429,8 @@ class _APISession:
                           if key in {"accept", "x-origem", "xaplication"}}
         limit = _attempt_limit()
         delay = _bounded_number(os.getenv("SEDA_CASAS_BAHIA_SEARCH_RETRY_SLEEP_SECONDS", "3"), 3, 0, 30)
+        # Keep only this page's validated response while retrying its price request.
+        parser_data = None
         for attempt in range(1, limit + 1):
             if attempt > 1:
                 time.sleep(delay * (attempt - 1))
@@ -439,16 +441,19 @@ class _APISession:
                 interval_wait = max(0, MIN_SEARCH_INTERVAL_SECONDS - (time.monotonic() - self.last_search_finished))
                 time.sleep(interval_wait)
                 item["interval_wait_seconds"] = round(interval_wait, 3)
-                try:
-                    search_result, data = _browser_fetch(self.browser.driver, search_api.SEARCH_URL, params,
-                                                        "GET", search_headers, None, seconds, self.document_frame)
-                finally:
-                    self.last_search_finished = time.monotonic()
-                item["search"] = search_result
-                item["status_code"] = search_result["status_code"]
-                if search_result.get("error"):
-                    raise browser_listing.EvidenceError(search_result["error"])
-                parser_data, context = _parser_context(data, requested)
+                if parser_data is None:
+                    try:
+                        search_result, data = _browser_fetch(self.browser.driver, search_api.SEARCH_URL, params,
+                                                            "GET", search_headers, None, seconds, self.document_frame)
+                    finally:
+                        self.last_search_finished = time.monotonic()
+                    item["search"] = search_result
+                    item["status_code"] = search_result["status_code"]
+                    if search_result.get("error"):
+                        raise browser_listing.EvidenceError(search_result["error"])
+                    parser_data, context = _parser_context(data, requested)
+                else:
+                    item["search_reused"] = True
                 item.update(context)
                 products = parser_data["products"]
                 product_items, sku_items = price_api._mode3_listing_price_items(products)
@@ -467,32 +472,55 @@ class _APISession:
                 if price_result.get("error"):
                     raise browser_listing.EvidenceError(price_result["error"])
                 item["stage"] = "validation"
-                raw = search_api._as_next_data_html(parser_data, url)
-                from .mode3_prices import enrich
-                html, ids, row_count = enrich(raw, url, [prices])
-                group = (requested[0], requested[2])
-                previous = self.page_ids.setdefault(group, {})
-                if any(page != requested[1] and old_ids == set(ids) for page, old_ids in previous.items()):
-                    raise browser_listing.EvidenceError("earlier_page_repeated_for_other_page")
-                previous[requested[1]] = set(ids)
+                html, ids, row_count = self._admit_search(parser_data, url, requested, [prices])
                 item.update({"stage": "complete", "status_code": 200, "products": len(ids),
                              "parsed_rows": row_count, "identity_checked": True,
                              "elapsed_seconds": round(time.monotonic() - started, 3)})
                 print(f"[seda] casas_bahia mode=3 uc_api page={requested[1]} attempt={attempt}/{limit} "
                       f"products={len(ids)} rows={row_count} "
-                      f"search_seconds={search_result.get('elapsed_seconds', 0)} "
+                      f"search_seconds={item.get('search', {}).get('elapsed_seconds', 0)} "
                       f"price_seconds={price_result.get('elapsed_seconds', 0)} "
                       f"elapsed_seconds={item['elapsed_seconds']}", flush=True)
                 return {"success": True, "text": html, "status_code": 200, "method": "uc_api",
                         "products": len(ids), "trace": trace}
             except Exception as exc:
+                if item["stage"] == "price" and item.get("price", {}).get("error") != "document_navigation_during_api_call":
+                    self.last_search_finished = time.monotonic()
+                else:
+                    parser_data = None
                 item["error"] = _safe_error(exc)
                 print(f"[seda] casas_bahia mode=3 uc_api page={requested[1]} attempt={attempt}/{limit} "
                       f"stage={item['stage']} status={item['status_code']} error={item['error']}", flush=True)
+        failure = {"success": False, "text": "", "status_code": trace[-1]["status_code"],
+                   "method": "uc_api", "error": trace[-1]["error"], "trace": trace}
         if trace[-1]["status_code"] == 403:
-            return self._ssr_fallback(url, timeout, trace)
-        return {"success": False, "text": "", "status_code": trace[-1]["status_code"],
-                "method": "uc_api", "error": trace[-1]["error"], "trace": trace}
+            failure = self._ssr_fallback(url, timeout, trace)
+            if failure.get("success"):
+                return failure
+        if parser_data is None:
+            return failure
+        try:
+            html, ids, count = self._admit_search(parser_data, url, requested, [])
+        except Exception as exc:
+            trace[-1]["pending_validation_error"] = _safe_error(exc)
+            return failure
+        trace[-1]["price_pending_rows"] = count
+        print(f"[seda] casas mode=3 page={requested[1]} search_verified=true price_pending_rows={count}", flush=True)
+        return {"success": True, "text": html, "status_code": 200, "method": "uc_api",
+                "products": len(ids), "trace": failure["trace"]}
+
+    def _admit_search(self, parser_data, url, requested, price_payloads):
+        from . import search_api
+        from .mode3_prices import enrich
+
+        raw = search_api._as_next_data_html(parser_data, url)
+        html, ids, row_count = enrich(raw, url, price_payloads)
+        group = (requested[0], requested[2])
+        previous = self.page_ids.setdefault(group, {})
+        if any(page != requested[1] and old_ids == set(ids) for page, old_ids in previous.items()):
+            raise browser_listing.EvidenceError("earlier_page_repeated_for_other_page")
+        previous[requested[1]] = set(ids)
+        return html, ids, row_count
 
 
 def fetch_listing(url, timeout=None):
