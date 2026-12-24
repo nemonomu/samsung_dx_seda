@@ -1,18 +1,26 @@
 import json
 import os
+import tempfile
 import unittest
+from datetime import datetime
+from pathlib import Path
 from unittest.mock import patch
 
+from seda.common.translations import translate_row
 from seda.magalu.detail_api import _detail_from_item
 from seda.parsers import (
     magalu_coupon_text,
     magalu_offer_coupon_result,
     parse_detail,
+    parse_listing,
 )
+from seda.step00_config import read_csv, write_csv
 from seda.step08_detail_enrichment import (
     _merge_authoritative_detail,
     _merge_magalu_pdp_html,
 )
+from seda.step14_db_load import _db_value, _validate_db_csv_schema
+from seda.step15_final_output import _format_row, final_output_columns
 
 
 PRODUCT_URL = (
@@ -74,6 +82,108 @@ def _pdp_html(item, body=""):
 
 
 class MagaluDiscountTypeDetailTest(unittest.TestCase):
+    def test_coupon_unit_from_tag_or_graphql_message(self):
+        cases = (
+            ({"discountType": "percentage", "discountValue": 1}, "Cupom 1% OFF"),
+            ({"discountType": "absolute", "discountValue": 1}, "Cupom R$ 1 OFF"),
+            ({"discountValue": 10, "message": "10.00% OFF com cupom"}, "Cupom 10% OFF"),
+            ({"discountValue": 10, "message": "10% OFF até R$ 100"}, "Cupom 10% OFF"),
+            ({"discountValue": 1, "message": "1% de desconto com cupom"}, "Cupom 1% OFF"),
+            ({"message": "1,50% OFF com cupom"}, "Cupom 1,5% OFF"),
+            ({"discountValue": 150, "message": "R$ 150 OFF com cupom"}, "Cupom R$ 150 OFF"),
+        )
+        for fields, expected in cases:
+            with self.subTest(fields=fields):
+                offer = _offer("magazineluiza")
+                offer["seller"]["tags"] = [
+                    {"type": "base_price", "discountType": "percentage", "discountValue": 15},
+                    {"type": "coupon", **fields},
+                ]
+                detail = _detail_from_item(_item([offer]), seller_id="magazineluiza")
+                self.assertEqual(detail["discount_type"], expected)
+                self.assertTrue(detail["_discount_type_checked"])
+
+    def test_magalu_card_only_collects_the_coupon(self):
+        for label, expected in (("Cupom 1% OFF", "Cupom 1% OFF"), ("", "")):
+            with self.subTest(label=label):
+                card = (f'<a data-testid="product-card-link" href="{PRODUCT_URL}">'
+                        f'Smart TV Samsung 43 R$ 1.500,00 15% OFF <span>{label}</span></a>')
+                rows = parse_listing(card, "Magalu", "https://www.magazineluiza.com.br", "search")
+                self.assertEqual(rows[0]["discount_type"], expected)
+
+    def test_pdp_coupon_area_excludes_unrelated_discounts_and_sellers(self):
+        body = ('<span>17% OFF</span><section data-testid="coupon-code-container">'
+                '<span>10% OFF</span><button>Copiar</button></section>')
+        for seller, expected in (("magazineluiza", "Cupom 10% OFF"), ("other", "")):
+            with self.subTest(seller=seller):
+                detail = parse_detail(
+                    _pdp_html(_item([_offer(seller)]), body),
+                    "Magalu", "https://www.magazineluiza.com.br", PRODUCT_URL,
+                )
+                self.assertEqual(detail.get("discount_type", ""), expected)
+
+    def test_pdp_uses_only_requested_seller_percent_tag(self):
+        seller = _offer("magazineluiza")
+        seller["seller"]["tags"] = [
+            {"type": "coupon", "discountType": "percentage", "discountValue": 10},
+        ]
+        body = '<section data-testid="coupon-code-container">5% OFF</section>'
+        detail = parse_detail(
+            _pdp_html(_item([_offer("other", 150), seller]), body),
+            "Magalu", "https://www.magazineluiza.com.br", PRODUCT_URL,
+        )
+        self.assertEqual(detail["discount_type"], "Cupom 10% OFF")
+
+    def test_existing_pdp_fetch_can_resolve_an_untyped_graphql_coupon(self):
+        for unit, label, expected in (
+            (None, "1% OFF", "Cupom 1% OFF"),
+            (None, "10% OFF", "Cupom R$ 1 OFF"),
+            ("absolute", "1% OFF", "Cupom R$ 1 OFF"),
+        ):
+            with self.subTest(unit=unit, label=label), patch.dict(
+                os.environ, {"SEDA_PRODUCT_LINE": "TV", "SEDA_MAGALU_SHIPPING_FROM_SSR_ITEM": "0"}
+            ):
+                offer = _offer("magazineluiza", 1)
+                tag = offer["seller"]["tags"][0]
+                tag["message"] = None
+                tag["discountType"] = unit
+                item = _item([offer])
+                row = self._complete_detail_row()
+                detail = _detail_from_item(item, seller_id="magazineluiza")
+                for key in ("screen_size", "estimated_annual_electricity_use"):
+                    detail[key] = row[key]
+                _merge_authoritative_detail(row, detail)
+                self.assertEqual(row["discount_type"], "Cupom R$ 1 OFF")
+                body = f'<section data-testid="coupon-code-container">{label}</section>'
+                result = {"status_code": 200, "text": _pdp_html(item, body), "method": "test"}
+                with patch("seda.step08_detail_enrichment._fetch_magalu_next_html", return_value=result) as fetch:
+                    _merge_magalu_pdp_html(row, PRODUCT_URL)
+                    fetch.assert_not_called()
+                    row["retailer_sku_name_similar"] = ""
+                    _merge_magalu_pdp_html(row, PRODUCT_URL)
+                    fetch.assert_called_once_with(PRODUCT_URL, label="pdp")
+                self.assertEqual(row["discount_type"], expected)
+
+    def test_magalu_coupon_survives_csv_translation_final_output_and_db_conversion(self):
+        for line in ("TV", "REF", "LDY"):
+            with self.subTest(line=line), tempfile.TemporaryDirectory() as tmp, patch.dict(
+                os.environ, {"SEDA_PRODUCT_LINE": line, "SEDA_ACTIVE_RETAILER": "magalu",
+                             "SEDA_TRANSLATE_OUTPUT": "1"},
+            ):
+                row = {"retailer": "Magalu", "product_url": PRODUCT_URL,
+                       "discount_type": "Cupom 1,5% OFF; Cupom R$ 150 OFF"}
+                path = Path(tmp) / "rows.csv"
+                write_csv(path, [row], columns=list(row))
+                formatted = _format_row(read_csv(path)[0], datetime(2026, 12, 24))
+                write_csv(path, [formatted], columns=final_output_columns())
+                rows = read_csv(path)
+                _validate_db_csv_schema(rows, path)
+                self.assertEqual(_db_value("discount_type", rows[0]["discount_type"]),
+                                 "Coupon 1.5% off; Coupon R$ 150 off")
+        self.assertIsNone(_db_value("discount_type", ""))
+        casas = {"retailer": "Casas Bahia", "discount_type": "Cupom 1% OFF"}
+        self.assertEqual(translate_row(casas)["discount_type"], "1% discount off")
+
     def test_coupon_amount_is_not_hardcoded(self):
         cases = (
             (1, "Cupom R$ 1 OFF"),

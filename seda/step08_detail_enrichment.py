@@ -179,8 +179,16 @@ MAGALU_DOM_LABELS = {
 def _merge_missing_detail_fields(row, detail, fields):
     updated = False
     for key in fields:
-        if detail.get(key) and not row.get(key):
+        # An already-fetched PDP may resolve a numeric-only Magalu coupon.
+        resolves_unit = (
+            key == "discount_type"
+            and row.get("retailer") == "Magalu"
+            and detail.get(key) == row.get("_magalu_untyped_coupon_percent")
+        )
+        if detail.get(key) and (not row.get(key) or resolves_unit):
             row[key] = detail[key]
+            if resolves_unit:
+                row.pop("_magalu_untyped_coupon_percent", None)
             updated = True
     return updated
 
@@ -1492,6 +1500,8 @@ def _merge_authoritative_detail(row, detail, *, identity_verified=False):
     """
     if "_discount_type_checked" in detail:
         row["_discount_type_checked"] = detail.get("_discount_type_checked") is True
+        if row.get("retailer") == "Magalu":
+            row["_magalu_untyped_coupon_percent"] = detail.get("_magalu_untyped_coupon_percent", "")
     if _is_magalu_tv_row(row):
         _merge_non_empty(row, {key: value for key, value in detail.items() if key != "sku"})
         _merge_magalu_tv_reference_sku(

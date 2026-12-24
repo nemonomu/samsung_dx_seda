@@ -1396,16 +1396,9 @@ def magalu_discount_text(tags, price=None):
             value = tag.get("discountValue")
             message = clean_text(tag.get("message"))
             if tag_type == "coupon":
-                if value not in (None, ""):
-                    try:
-                        amount = float(str(value).replace(",", "."))
-                        amount_text = str(int(amount)) if amount.is_integer() else str(amount).replace(".", ",")
-                        values.append(f"Cupom R$ {amount_text} OFF")
-                        continue
-                    except ValueError:
-                        pass
-                if message:
-                    values.append(message)
+                coupon = magalu_coupon_text([tag])
+                if coupon:
+                    values.append(coupon)
                 continue
             if value not in (None, ""):
                 try:
@@ -1428,6 +1421,18 @@ def magalu_discount_text(tags, price=None):
             values.append(f"{amount_text}% OFF")
     return "; ".join(dict.fromkeys(values))
 
+
+_MAGALU_PERCENT_OFF = re.compile(r"(\d+(?:[.,]\d+)?)\s*%\s*OFF\b", re.I)
+_MAGALU_COUPON_PERCENT = re.compile(r"(\d+(?:[.,]\d+)?)\s*%")
+
+
+def _magalu_percent_coupon(value):
+    number = str(value).replace(".", ",")
+    if "," in number:
+        number = number.rstrip("0").rstrip(",")
+    return f"Cupom {number}% OFF"
+
+
 def magalu_coupon_text(tags):
     if not isinstance(tags, list):
         return ""
@@ -1438,8 +1443,20 @@ def magalu_coupon_text(tags):
             or clean_text(tag.get("type")).casefold() != "coupon"
         ):
             continue
+        message = clean_text(tag.get("message"))
+        unit = clean_text(tag.get("discountType")).casefold()
         value = tag.get("discountValue")
-        if value not in (None, ""):
+        # GraphQL may only expose the unit in the coupon's own message.
+        number = str(value).strip()
+        if unit == "percentage" and re.fullmatch(r"\d+(?:[.,]\d+)?", number):
+            values.append(_magalu_percent_coupon(number))
+            continue
+        percent = _MAGALU_COUPON_PERCENT.search(message)
+        if unit != "absolute" and percent and "R$" not in message[:percent.start()].upper():
+            values.append(_magalu_percent_coupon(percent.group(1)))
+            continue
+        # Preserve the legacy amount format for numeric-only coupon tags.
+        if unit != "percentage" and value not in (None, ""):
             try:
                 amount = float(str(value).replace(",", "."))
                 amount_text = str(int(amount)) if amount.is_integer() else str(amount).replace(".", ",")
@@ -1447,10 +1464,23 @@ def magalu_coupon_text(tags):
                 continue
             except ValueError:
                 pass
-        message = clean_text(tag.get("message"))
         if message:
             values.append(message)
     return "; ".join(dict.fromkeys(values))
+
+
+def magalu_untyped_coupon_percent(offer, coupon_text):
+    """Return a candidate only for an ambiguous amount, never a confirmed discount."""
+    amount = re.fullmatch(r"Cupom R\$ (\d+(?:,\d+)?) OFF", coupon_text)
+    if not amount:
+        return ""
+    coupons = [
+        tag for tag in offer["seller"]["tags"]
+        if isinstance(tag, dict) and clean_text(tag.get("type")).casefold() == "coupon"
+    ]
+    if len(coupons) != 1 or coupons[0].get("discountType") or clean_text(coupons[0].get("message")):
+        return ""
+    return _magalu_percent_coupon(amount.group(1))
 
 
 def magalu_offer_coupon_result(offer, seller_id=None):
@@ -1542,7 +1572,10 @@ def _savings_from_text(text):
     return f"{value.replace(',', '.')}%"
 
 def _coupon_text_from_text(text):
-    values = re.findall(r"Cupom\s+R\$\s*[\d\.]+(?:,\d{2})?\s*OFF", clean_text(text), re.I)
+    text = clean_text(text)
+    values = re.findall(r"Cupom\s+R\$\s*[\d\.]+(?:,\d{2})?\s*OFF", text, re.I)
+    for match in re.finditer(r"\bCupom\s+" + _MAGALU_PERCENT_OFF.pattern, text, re.I):
+        values.append(_magalu_percent_coupon(match.group(1)))
     return "; ".join(dict.fromkeys(clean_text(value) for value in values))
 
 def _parse_listing_from_jsonld(html_text, retailer, base_url, source_url, run_id):
@@ -2137,7 +2170,7 @@ def _summary_review_content(html_text):
 
 
 def _magalu_pdp_coupon_text(html_text):
-    """렌더링된 PDP의 쿠폰 전용 영역에서 금액 쿠폰 문구만 추출한다."""
+    """상품 상세의 쿠폰 전용 영역에서만 정액·정률 쿠폰을 추출한다."""
     if not BeautifulSoup:
         return ""
     soup = BeautifulSoup(html_text, "html.parser")
@@ -2150,6 +2183,8 @@ def _magalu_pdp_coupon_text(html_text):
             re.I,
         ):
             values.append(f"Cupom R$ {match.group(1)} OFF")
+        for match in _MAGALU_PERCENT_OFF.finditer(text):
+            values.append(_magalu_percent_coupon(match.group(1)))
     return "; ".join(dict.fromkeys(values))
 
 def _parse_magalu_next_detail(html_text, base_url, product_url):
@@ -2171,8 +2206,13 @@ def _parse_magalu_next_detail(html_text, base_url, product_url):
         coupon_offer,
         seller_id=seller_id,
     )
-    html_coupon = _magalu_pdp_coupon_text(html_text)
-    discount_type = discount_type or html_coupon
+    # The rendered coupon belongs to the displayed offer, not another seller.
+    displayed_seller = not seller_id or coupon_offer is offer
+    html_coupon = _magalu_pdp_coupon_text(html_text) if displayed_seller else ""
+    if html_coupon and (
+        not discount_type or html_coupon == magalu_untyped_coupon_percent(coupon_offer, discount_type)
+    ):
+        discount_type = html_coupon
     best_price = offer.get("bestPrice") if isinstance(offer.get("bestPrice"), dict) else {}
 
     html_summary = _summary_review_content(html_text)

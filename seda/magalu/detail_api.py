@@ -13,6 +13,7 @@ from ..parsers import (
     ldy_color_from_text,
     magalu_exact_factsheet_reference,
     magalu_offer_coupon_result,
+    magalu_untyped_coupon_percent,
     preferred_magalu_sku,
 )
 from ..step00_config import product_line
@@ -720,6 +721,7 @@ def _detail_from_item(item, seller_id=None):
         "final_sku_price": format_brl(best_price.get("totalAmount") or offer.get("price")),
         "discount_type": discount_type,
         "_discount_type_checked": discount_type_checked,
+        "_magalu_untyped_coupon_percent": magalu_untyped_coupon_percent(offer, discount_type),
         "screen_size": semantic_fields["screen_size"],
         "estimated_annual_electricity_use": semantic_fields["estimated_annual_electricity_use"],
         "model_year": _factsheet_value(item, ["ano de lancamento", "ano de lançamento", "ano do modelo"])

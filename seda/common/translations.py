@@ -53,6 +53,7 @@ MONTH_TRANSLATIONS = {
 
 def translate_row(row):
     translated = dict(row)
+    retailer = str(row.get("retailer") or row.get("account_name") or "").strip().casefold()
     preserved = translated.pop(PRESERVE_TRANSLATION_FIELDS_KEY, ())
     if isinstance(preserved, str):
         preserved = {preserved}
@@ -62,25 +63,30 @@ def translate_row(row):
         preserved = set()
     for field in TRANSLATABLE_FIELDS:
         if field in translated and field not in preserved:
-            translated[field] = translate_value(field, translated.get(field, ""))
+            translated[field] = translate_value(field, translated.get(field, ""), retailer=retailer)
     return translated
 
 
-def translate_value(field, value):
+def translate_value(field, value, *, retailer=""):
     if value in (None, ""):
         return ""
     text = str(value).strip()
     if not text:
         return ""
     parts = [part.strip() for part in text.split(";")]
-    translated_parts = [_translate_single(field, part) for part in parts if part]
+    translated_parts = [_translate_single(field, part, retailer=retailer) for part in parts if part]
     return "; ".join(dict.fromkeys(part for part in translated_parts if part))
 
 
-def _translate_single(field, text):
+def _translate_single(field, text, *, retailer=""):
     if field == "sku_status":
         return _translate_sku_status(text)
     if field == "discount_type":
+        if retailer == "magalu":
+            # Intermediate CSVs can already contain the English coupon label.
+            coupon = re.fullmatch(r"(?:Cupom|Coupon)\s+(\d+(?:[.,]\d+)?)\s*%\s*OFF", text, re.I)
+            if coupon:
+                return f"Coupon {coupon.group(1).replace(',', '.')}% off"
         return _translate_discount_type(text)
     if field == "delivery_availability":
         return _translate_delivery(text)
