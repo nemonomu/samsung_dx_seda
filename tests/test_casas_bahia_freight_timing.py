@@ -7,7 +7,7 @@ import unittest
 from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from seda.casas_bahia import diagnostics as timing
 from seda.casas_bahia import freight_cdp_backfill as freight
@@ -105,6 +105,93 @@ class NativeFreightTests(unittest.TestCase):
             return await original(page, target, args, expected, **kwargs)
         with patch.object(freight, '_native_attempt', attempt):
             return asyncio.run(freight._native_freight_item(page, TARGET, args or settings()))
+
+    def test_access_denied_or_redirect_is_not_out_of_stock(self):
+        with patch.object(freight, "mode3_enabled", return_value=True):
+            for status, reason in ((403, "access_denied"), (200, "access_denied"), (0, "redirect_loop")):
+                page = Page(stock=True)
+                page.goto = AsyncMock(return_value=SimpleNamespace(status=status))
+                if not status:
+                    page.goto.side_effect = RuntimeError("net::ERR_TOO_MANY_REDIRECTS sensitive")
+                page.title = AsyncMock(return_value="Access Denied")
+                item = self.collect(page)
+                self.assertFalse(item["ok"])
+                self.assertEqual(item["error"], reason)
+                self.assertNotIn("sensitive", str(item))
+                self.assertFalse(page.listeners)
+                page.goto.assert_awaited_once()
+
+    def test_redirect_warmup_uses_one_private_context_without_clearing_shared_cookies(self):
+        self.check_warmup(False)
+
+    def test_repeated_warmup_redirect_still_reaches_native_products(self):
+        self.check_warmup(True)
+
+    def check_warmup(self, repeated):
+        shared_page, private_page = AsyncMock(), AsyncMock()
+        shared_page.goto.side_effect = RuntimeError("net::ERR_TOO_MANY_REDIRECTS")
+        if repeated:
+            private_page.goto.side_effect = RuntimeError("net::ERR_TOO_MANY_REDIRECTS")
+        shared, private = AsyncMock(), AsyncMock()
+        shared.new_page.return_value, private.new_page.return_value = shared_page, private_page
+        browser = AsyncMock()
+        browser.contexts = [shared]
+        browser.new_context.return_value = private
+        manager = AsyncMock()
+        manager.__aenter__.return_value.chromium.connect_over_cdp.return_value = browser
+        module = SimpleNamespace(async_playwright=Mock(return_value=manager))
+        with tempfile.TemporaryDirectory() as folder, patch.dict("sys.modules", {"playwright.async_api": module}), patch.object(
+            freight, "mode3_enabled", return_value=True), patch.object(freight, "ensure_playwright_temp_dir"), patch.object(
+            freight, "ensure_chrome_cdp", return_value={}), patch.object(freight, "_read_csv", return_value=([{}], [])), patch.object(
+            freight, "_targets", return_value=[TARGET]), patch.object(freight, "_write_csv"), patch.object(
+            freight, "_native_backfill", new_callable=AsyncMock) as collect:
+            args = settings(input="unused", output=str(Path(folder) / "test.csv"), limit=0, cdp_url="unused",
+                            cdp_start_timeout=1, no_auto_start_cdp=True, warmup_url="https://example.invalid",
+                            wait_ms=1, native_only=not repeated, native_fallback=True, force=True, close_browser=False)
+            result = asyncio.run(freight.run(args))
+            self.assertEqual(result["stats"]["redirect_session_retry"], 1)
+            self.assertEqual(result["stats"].get("warmup_redirect_loop", 0), int(repeated))
+            self.assertIsNone(collect.await_args.kwargs["fresh_page"])
+            browser.new_context.assert_awaited_once()
+            self.assertIs(collect.await_args.args[0], private_page)
+            shared.clear_cookies.assert_not_called()
+            shared.close.assert_not_called()
+            shared_page.close.assert_awaited_once()
+            private.close.assert_awaited_once()
+            browser.close.assert_not_called()
+
+    def test_product_redirect_recovers_matching_response_and_preserves_output(self):
+        original = Page()
+        original.goto = AsyncMock(side_effect=RuntimeError("net::ERR_TOO_MANY_REDIRECTS"))
+        good = Response(text='{"options":[{"name":"Normal","deadline":"2 dias"}]}')
+        good.url = "/sku/123456/freight/seller/123/zipcode/01010-010/source/CB"
+        private = Page([good])
+        async def send(url, **kwargs):
+            if private.visits:
+                raise RuntimeError("net::ERR_TOO_MANY_REDIRECTS")
+            private.visits += 1
+            for listener in private.listeners[:]:
+                listener(good)
+        private.goto = AsyncMock(side_effect=send)
+        new_page = AsyncMock(return_value=private)
+        rows = [{"delivery_availability": "", "final_sku_price": "100"},
+                {"delivery_availability": "existing", "final_sku_price": "200"}]
+        stats, errors = Counter(), []
+        targets = [TARGET, dict(TARGET, row_index=1, sku_id="111", product_url="https://example.invalid/p/111")]
+        with patch.object(freight, "mode3_enabled", return_value=True):
+            asyncio.run(freight._native_backfill(original, rows, targets, settings(native_limit=0),
+                                                stats, errors, fresh_page=new_page))
+        new_page.assert_awaited_once()
+        self.assertEqual((stats["updated"], stats["failed"]), (1, 1))
+        self.assertEqual(errors[0]["error"], "redirect_loop")
+        self.assertEqual(private.listeners, [])
+        self.assertEqual(original.listeners, [])
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "out.csv"
+            freight._write_csv(path, rows, list(rows[0]))
+            saved, _ = freight._read_csv(path)
+            self.assertEqual([r["delivery_availability"] for r in saved], ["Normal 2 dias", "existing"])
+            self.assertEqual([r["final_sku_price"] for r in saved], ["100", "200"])
 
     def test_success_preserves_delivery_merge(self):
         page = Page([Response(text='{"ok":true}')])

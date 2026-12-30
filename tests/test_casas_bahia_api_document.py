@@ -93,6 +93,40 @@ class PreparationTests(unittest.TestCase):
         result = preparation._navigate(driver, URL, browser_listing._request_identity(URL))
         return result, driver
 
+    def test_explicit_browser_errors_are_not_valid_documents(self):
+        for html, reason in [
+            ("<title>Access Denied</title>", "access_denied"),
+            ("<h1>Acesso negado</h1>", "access_denied"),
+            ("ERR_TOO_MANY_REDIRECTS", "redirect_loop"),
+        ]:
+            result, _ = self.navigate({"body": html})
+            self.assertFalse(result["success"])
+            self.assertEqual(result["status_code"], 200)
+            self.assertEqual(result["error"], reason)
+        result, _ = self.navigate({"body": "<div>Accept cookies</div>" + root_document()})
+        self.assertTrue(result["success"])
+
+    def test_redirect_network_error_must_belong_to_top_document(self):
+        for frame, is_loop in [("top", True), ("child", False)]:
+            driver = FakeDriver([])
+            events = [
+                {"method": "Network.requestWillBeSent", "params": {
+                    "type": "Document", "requestId": "request", "frameId": frame}},
+                {"method": "Network.loadingFailed", "params": {
+                    "requestId": "request", "errorText": "net::ERR_TOO_MANY_REDIRECTS"}},
+            ]
+            logs = [{"message": json.dumps({"message": event})} for event in events]
+            with patch.object(driver, "get", side_effect=lambda url: setattr(driver, "logs", logs)):
+                result = preparation._navigate(driver, URL, browser_listing._request_identity(URL))
+            self.assertEqual(result["error"] == "redirect_loop", is_loop)
+
+    def test_redirect_exception_is_redacted(self):
+        driver = FakeDriver([])
+        with patch.object(driver, "get", side_effect=RuntimeError("net::ERR_TOO_MANY_REDIRECTS private-value")):
+            result = preparation._navigate(driver, URL, browser_listing._request_identity(URL))
+        self.assertEqual(result["error"], "redirect_loop")
+        self.assertNotIn("private-value", str(result))
+
     def test_homepage_then_listing_without_any_price_response(self):
         driver = FakeDriver([{"body": HOME}, {"body": root_document()}])
         browser = ProbeBrowserSession()
@@ -154,6 +188,48 @@ class PreparationTests(unittest.TestCase):
             with self.subTest(error=error), self.assertRaisesRegex(browser_listing.EvidenceError, error):
                 preparation._validate_document(root_document(raw), request)
 
+    def test_tv_search_click_supplies_document_without_second_url_navigation(self):
+        driver = FakeDriver([{"body": HOME}, {"body": root_document()}])
+        driver.title = "Home"
+        driver.current_url = preparation.HOME_URL
+        hidden, field, button = Mock(), Mock(), Mock()
+        hidden.is_displayed.return_value = False
+        self.mocks[0].side_effect = iter(range(100))
+        field.get_attribute.side_effect = ["", "TV"]
+        driver.find_elements = Mock(side_effect=[[hidden, field], [button]])
+        button.click.side_effect = lambda: driver.get(URL.split("?")[0])
+        with patch("seda.step00_config.casas_bahia_search_term", return_value="tv"):
+            result = preparation.prepare(SimpleNamespace(start=Mock(), driver=driver), URL,
+                                         restart_browser=Mock())
+        self.assertTrue(result["success"])
+        field.send_keys.assert_called_once_with("TV")
+        button.click.assert_called_once_with()
+        self.assertEqual([preparation.HOME_URL, URL.split("?")[0]], driver.visits)
+        self.assertEqual(2, result["document_navigations"])
+
+    def test_search_form_unavailable_vs_access_denied(self):
+        for reason in ("search_page_not_ready", "access_denied"):
+            driver = FakeDriver([{"body": HOME}, {"body": root_document()}])
+            with patch("seda.casas_bahia.search_fallback.submit_search",
+                       side_effect=browser_listing.EvidenceError(reason)):
+                result = preparation.prepare(SimpleNamespace(start=Mock(), driver=driver), URL,
+                                             restart_browser=Mock())
+            if reason == "access_denied":
+                self.assertEqual([preparation.HOME_URL], driver.visits)
+                self.assertEqual(reason, result["error"])
+            else:
+                self.assertEqual([preparation.HOME_URL, URL], driver.visits)
+                self.assertTrue(result["success"])
+
+    def test_search_entry_not_used_for_other_pages_sorts_or_product_lines(self):
+        for url in (URL.replace("page=1", "page=2"), URL + "&ordenacao=maisvendidos",
+                    URL.replace("/tv/", "/geladeira/")):
+            driver = FakeDriver([{"body": HOME}, {"status": 500}])
+            with patch("seda.casas_bahia.search_fallback.submit_search") as submit:
+                preparation.prepare(SimpleNamespace(start=Mock(), driver=driver), url, restart_browser=Mock())
+            submit.assert_not_called()
+            self.assertEqual([preparation.HOME_URL, url], driver.visits)
+
     def test_one_same_browser_403_retry_then_api_preparation_success(self):
         driver = FakeDriver([{"body": HOME}, {"status": 403}, {"body": root_document()}])
         browser = SimpleNamespace(start=Mock(), driver=driver)
@@ -163,6 +239,14 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual([preparation.HOME_URL, URL, URL], driver.visits)
         self.assertEqual([200, 403, 200], [t["status_code"] for t in result["trace"]])
         browser.start.assert_called_once()
+
+    def test_completed_top_level_denial_does_not_poll_another_30_seconds(self):
+        result, _ = self.navigate({"status": 403})
+        self.assertEqual("document_not_200", result["error"])
+        self.mocks[1].assert_not_called()
+        result, _ = self.navigate({"status": 403, "completed": False})
+        self.assertFalse(result["success"])
+        self.assertTrue(self.mocks[1].called)
 
     def test_homepage_failure_never_opens_listing(self):
         driver = FakeDriver([{"status": 403}])

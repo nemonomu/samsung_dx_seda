@@ -2,7 +2,7 @@ import os
 import subprocess
 
 from .detail_publish import detail_consumer_guard
-from .step00_config import run_root, write_json
+from .step00_config import product_line, run_date, run_root, write_json
 
 
 def main():
@@ -18,6 +18,8 @@ def _main(root):
         write_json(output, {"success": True, "synced": False, "skip_reason": "SEDA_S3_DEST is not set."})
         print(f"[seda] wrote {output}")
         return
+    if os.getenv("SEDA_TEST_RUN") == "1":
+        destination = f"{destination.rstrip('/')}/test/casas_bahia/{product_line().lower()}/{run_date()}"
     command = [
         "aws",
         "s3",

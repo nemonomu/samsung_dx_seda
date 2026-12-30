@@ -74,10 +74,10 @@ class FallbackTests(unittest.TestCase):
 
     def test_price_403_also_uses_ssr_after_three_attempts(self):
         self.browser.fetch.side_effect = [ssr()]
-        with patch.object(api, "_browser_fetch", side_effect=[good()[0], response(None, 403)] * 3) as fetch:
+        with patch.object(api, "_browser_fetch", side_effect=[good()[0]] + [response(None, 403)] * 3) as fetch:
             result = self.session.fetch(URL)
         self.assertTrue(result["success"])
-        self.assertEqual(6, fetch.call_count)
+        self.assertEqual(4, fetch.call_count)
         self.assertEqual(3, len([t for t in result["trace"] if t.get("stage") == "price"]))
 
     def test_success_refreshes_frame_and_next_page_uses_api(self):

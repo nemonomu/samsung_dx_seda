@@ -1,7 +1,7 @@
 """Offline listing-only browser recovery; no live Chrome, network, or waits."""
 import os
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import pytest
 
@@ -16,6 +16,22 @@ from seda.casas_bahia.browser_probe_session import ProbeBrowserSession
 
 URL = "https://www.casasbahia.com.br/tv/b?page=1"
 FRAME = {"id": "top", "loaderId": "new"}
+
+
+def test_driver_url_error_logs_only_reason_type(capsys):
+    import ssl
+    import socket
+    from urllib.error import URLError
+    from seda.casas_bahia.browser_probe_session import _timed_startup
+
+    for kind in (ssl.SSLCertVerificationError, socket.gaierror, TimeoutError):
+        failure = URLError(kind("private details"))
+        with pytest.raises(URLError) as raised:
+            _timed_startup("driver_prepare", Mock(side_effect=failure))
+        assert raised.value is failure
+        log = capsys.readouterr().out
+        assert f"error=URLError reason={kind.__name__}" in log
+        assert "private details" not in log
 
 
 def reply(status=200):
@@ -48,6 +64,7 @@ def test_listing_restarts_owned_browser_and_revalidates_homepage(fail_first_reco
         result = session._bootstrap(URL, 45)
         count = 3 if fail_first_recovery else 2
         assert factory.call_count == count
+        assert factory.call_args_list == [call()] * count
         assert session.browser is browsers[count - 1]
         assert session.document_frame == FRAME
         assert result["document_navigations"] == (7 if fail_first_recovery else 5)
@@ -139,3 +156,23 @@ def test_only_listing_factory_opts_in_and_default_keeps_detail_policy():
         session = api._APISession()
         session._bootstrap(URL, 45)
     browser.prepare_api.assert_called_once_with(URL, timeout=45)
+
+
+@pytest.mark.parametrize("repeat", [False, True])
+def test_redirect_loop_retries_once_and_rechecks_home_and_listing(repeat):
+    browsers = session_with_browsers()
+    loop = dict(reply(0), error="redirect_loop")
+    with patch.object(api, "ProbeBrowserSession", side_effect=browsers) as factory, \
+            patch.object(document, "_navigate", side_effect=[reply(), loop, reply(), loop if repeat else reply()]) as nav, \
+            patch.object(document.time, "sleep"):
+        session = api._APISession(listing_recovery=True)
+        result = document.prepare(session.browser, URL, restart_browser=session._restart_browser)
+        assert result["success"] is (not repeat)
+        assert result["document_navigations"] == 4
+        assert factory.call_args_list == [call(), call()]
+        browsers[0].close.assert_called_once()
+        assert [call.args[1] for call in nav.call_args_list] == [document.HOME_URL, URL] * 2
+
+
+def test_probe_browser_defaults_to_normal_window():
+    assert ProbeBrowserSession().start_minimized is False

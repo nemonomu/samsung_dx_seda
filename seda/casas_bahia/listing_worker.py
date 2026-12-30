@@ -43,6 +43,12 @@ def run_steps(module_names):
         raise ValueError("casas_listing_worker_requires_mode_3_or_4")
     try:
         configure_retailer("casas_bahia")
+        if selected_mode() == "3":
+            from seda.magalu.zenrows_client import preflight_error
+            from seda.step00_config import db_config
+
+            print(f"[seda] casas mode=3 preflight zenrows={preflight_error() or 'configured'} "
+                  f"db_config={'present' if db_config() else 'missing'} network=false", flush=True)
         for module_name in modules:
             run_id, common_module, is_listing = ALLOWED_MODULES[module_name]
             print(f"[run] in_process {module_name} run_id={run_id} shared_listing_browser=true", flush=True)
