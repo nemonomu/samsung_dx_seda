@@ -14,6 +14,11 @@ def isolated(monkeypatch):
     monkeypatch.setenv("SEDA_PRODUCT_LINE", "REF")
     monkeypatch.setenv("SEDA_ACTIVE_RETAILER", "casas_bahia")
     monkeypatch.setenv("SEDA_CASAS_BAHIA_LISTING_MODE", "3")
+    # recovery.main sets these directly. Restore even initially absent variables
+    # so later DB schema tests cannot read this run's temporary REF CSV.
+    for name in ("SEDA_RUN_ROOT", "SEDA_RUN_DATE", "SEDA_RETAILERS",
+                 "SEDA_POSTAL_CODE", "SEDA_CASAS_BAHIA_ZIPCODE"):
+        monkeypatch.setenv(name, "")
 
 
 def final_row(line="REF", **changes):
