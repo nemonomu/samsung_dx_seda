@@ -1,4 +1,4 @@
-"""Best-effort Telegram notification for an interrupted collection step."""
+"""Best-effort Telegram notices for collection issues and completed runs."""
 
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -131,15 +131,25 @@ def _credentials():
     return token.strip() if isinstance(token, str) else "", str(chat_id or "").strip()
 
 
+def notify_collection_success(retailer, product_line, steps, log):
+    scope = RUN_SCOPES.get(os.getenv("SEDA_TELEGRAM_RUN_SCOPE"))
+    if scope and any(step.name in COLLECTION_STEPS for step in steps):
+        _send_notice(scope, retailer, product_line, "✅", "수집 성공", log)
+
+
 def send_collection_notice(scope, retailer, product_line, stage, reason, log, title="수집 중단"):
+    icon = "⚠️" if title == "진행 지연" else "🛑"
+    _send_notice(scope, retailer, product_line, icon, f"{title}\n{stage} · {reason}", log)
+
+
+def _send_notice(scope, retailer, product_line, icon, text, log):
     try:
         token, chat_id = _credentials()
         if not token or not chat_id:
             status = "not_configured"
         else:
             product = product_line if product_line in {"TV", "REF", "LDY"} else "기타"
-            icon = "⚠️" if title == "진행 지연" else "🛑"
-            message = f"{icon} [SEDA {scope} · {RETAILERS[retailer]} · {product}] {title}\n{stage} · {reason}"
+            message = f"{icon} [SEDA {scope} · {RETAILERS[retailer]} · {product}] {text}"
             _send(token, chat_id, message)
             status = "sent"
     except (Exception, KeyboardInterrupt):

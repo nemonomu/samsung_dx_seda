@@ -6,7 +6,7 @@ from pathlib import Path
 
 from seda.common.collection_receipt import collection_receipt
 from seda.common.retailer_runner import _log_line, configure_retailer, run_module, step_env
-from seda.common.telegram_alerts import watch_collection_step
+from seda.common.telegram_alerts import notify_collection_success, watch_collection_step
 from seda.detail_publish import assert_detail_publish_complete
 from seda.step00_config import csv_count, dated_run_root, product_line, run_root
 from seda.zenrows_usage import start_execution as start_zenrows_usage_execution
@@ -280,18 +280,20 @@ def run_retailer_orchestrator(retailer_key, package_name, description):
         start_zenrows_usage_execution()
     log_file = os.environ.get("SEDA_RUN_LOG_FILE", "").strip()
 
+    def log(message):
+        _log_line(message, log_file)
+
     def watch(step):
-        return watch_collection_step(
-            retailer_key, product, step, dry_run=args.dry_run,
-            log=lambda message: _log_line(message, log_file),
-        )
+        return watch_collection_step(retailer_key, product, step, dry_run=args.dry_run, log=log)
 
     from seda.step15_final_output import _run_datetime
 
-    monitor = ((args.all or args.resume or args.from_step)
-               and not args.dry_run and any(step.name == 'db_load' for step in chosen))
-    with collection_receipt(retailer_key, product, _run_datetime, monitor) as (receipt_id, result):
+    run_through_db = ((args.all or args.resume or args.from_step)
+                      and not args.dry_run and any(step.name == 'db_load' for step in chosen))
+    with collection_receipt(retailer_key, product, _run_datetime, run_through_db) as (receipt_id, result):
         _run_selected(retailer_key, package_name, chosen, watch, args.dry_run, receipt_id, result)
+    if run_through_db:
+        notify_collection_success(retailer_key, product, chosen, log)
 
 
 def _run_selected(retailer_key, package_name, chosen, watch, dry_run, receipt_id, result):

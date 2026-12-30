@@ -49,7 +49,7 @@ class TelegramCollectionAlertsTests(unittest.TestCase):
 
         for product in ("REF", "LDY"):
             with self.assertRaises(SystemExit) as stopped:
-                self.run_pipeline("casas_bahia", product, "bsr_list", fail)
+                self.run_pipeline("casas_bahia", product, "--all", fail)
             self.assertEqual(stopped.exception.code, 7)
 
         messages = [call.args[2] for call in self.send.call_args_list]
@@ -69,12 +69,66 @@ class TelegramCollectionAlertsTests(unittest.TestCase):
             "🛑 [SEDA 단독 · Magalu · TV] 수집 중단\n목록 수집 · 사용자 중단 (Ctrl+C)",
         )
 
-    def test_success_dry_run_and_post_collection_failure_are_silent(self):
+    def test_all_sends_one_success_per_product_after_last_step(self):
+        os.environ["SEDA_TELEGRAM_RUN_SCOPE"] = "all"
+        os.environ["SEDA_CASAS_BAHIA_LISTING_MODE"] = "3"
+        with patch.object(orchestrator, "assert_detail_publish_complete"):
+            for product in ("TV", "REF", "LDY"):
+                self.send.reset_mock()
+                modules = []
+
+                def complete(module, **kwargs):
+                    self.send.assert_not_called()
+                    modules.append(module)
+                    return 0
+
+                self.run_pipeline("casas_bahia", product, "--all", complete)
+                self.assertEqual(modules[0], "seda.casas_bahia.listing_worker")
+                self.assertEqual([m.split(".")[-1] for m in modules[-3:]], [
+                    "step14_db_load", "step10_status_check", "step12_local_cleanup",
+                ])
+                self.send.assert_called_once_with(
+                    "123:test-token", "456", f"✅ [SEDA ALL · Casas Bahia · {product}] 수집 성공",
+                )
+
+    def test_standalone_success_and_resumed_collection(self):
+        with patch.object(orchestrator, "assert_detail_publish_complete"):
+            self.run_pipeline("magalu", "REF", "--all", lambda *a, **kw: 0)
+            self.send.assert_called_once_with(
+                "123:test-token", "456", "✅ [SEDA 단독 · Magalu · REF] 수집 성공",
+            )
+            self.send.reset_mock()
+            os.environ["SEDA_TELEGRAM_RUN_SCOPE"] = "all"
+            self.run_pipeline("casas_bahia", "TV", "--from-step", lambda *a, **kw: 0,
+                              "detail_enrichment", "--skip-local-cleanup")
+            self.send.assert_called_once_with(
+                "123:test-token", "456", "✅ [SEDA ALL · Casas Bahia · TV] 수집 성공",
+            )
+
+    def test_late_failure_never_reports_success(self):
+        for failed in ("step14_db_load", "step10_status_check", "step12_local_cleanup"):
+            with self.subTest(failed=failed), patch.object(orchestrator, "assert_detail_publish_complete"):
+                with self.assertRaises(SystemExit) as stopped:
+                    self.run_pipeline("magalu", "TV", "--all",
+                                      lambda module, **kw: 7 if module.endswith(failed) else 0)
+                self.assertEqual(stopped.exception.code, 7)
+                self.send.assert_not_called()
+
+    def test_success_notification_failure_does_not_fail_run(self):
+        self.send.side_effect = OSError("transport failed")
+        with patch.object(orchestrator, "assert_detail_publish_complete"):
+            self.run_pipeline("magalu", "TV", "--all", lambda *a, **kw: 0)
+        self.send.assert_called_once()
+
+    def test_single_step_dry_run_and_post_collection_only_are_silent(self):
         def recover(*args, **kwargs):
             telegram_alerts.record_collection_output("TimeoutError: recovered")
             return 0
 
         self.run_pipeline("magalu", "TV", "main_list", recover)
+        self.run_pipeline("magalu", "TV", "--all", recover, "--dry-run")
+        with patch.object(orchestrator, "assert_detail_publish_complete"):
+            self.run_pipeline("magalu", "TV", "--from-step", recover, "db_load")
         with self.assertRaises(SystemExit):
             self.run_pipeline("magalu", "TV", "main_list", lambda *a, **kw: 1, "--dry-run")
         with self.assertRaises(SystemExit):
@@ -137,6 +191,8 @@ class TelegramCollectionAlertsTests(unittest.TestCase):
 
     def test_pipeline_without_retailer_batch_scope_is_silent(self):
         del os.environ["SEDA_TELEGRAM_RUN_SCOPE"]
+        with patch.object(orchestrator, "assert_detail_publish_complete"):
+            self.run_pipeline("magalu", "TV", "--all", lambda *a, **kw: 0)
         with self.assertRaises(SystemExit):
             self.run_pipeline("magalu", "TV", "main_list", lambda *a, **kw: 5)
         self.send.assert_not_called()
