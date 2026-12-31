@@ -8,6 +8,7 @@ from urllib.parse import unquote, urlencode
 
 from . import browser_api_document as document, browser_listing, mode3_prices
 from .browser_probe_session import ProbeBrowserSession
+from .tv_coverage import listing_failures, listing_route
 
 SEARCH_INPUT = 'header input[data-qa="header-search-input"]'
 SEARCH_SUBMIT = 'header button[data-qa="header-search-submit"]'
@@ -283,33 +284,38 @@ def fetch_listing(url, timeout=None, *, primary):
     if browser_api._SESSION is not None:
         for key, pages in browser_api._SESSION.page_ids.items():
             _SESSION.page_ids.setdefault(key, {}).update(deepcopy(pages))
-    _log_backup('uc_search_ssr', 'start')
-    try:
-        result = _SESSION.listing(url)
-        result['method'] = 'uc_search_ssr'
-        result['trace'] = trace + [{'method': 'uc_search_ssr', 'status_code': result['status_code'], 'success': True}]
-        _log_backup('uc_search_ssr', 'success', result.get('status_code'))
-        return result
-    except Exception as exc:
-        _log_backup('uc_search_ssr', 'failure', getattr(_SESSION, 'status_code', None),
-                    exc if isinstance(exc, browser_listing.EvidenceError) else 'failed')
-        trace.append({'method': 'uc_search_ssr', 'status_code': getattr(_SESSION, 'status_code', 0),
-                      'error': browser_api._safe_error(exc), 'success': False})
     from . import seleniumbase_backup
+    routes = [('uc_search_ssr', lambda: _SESSION.listing(url))]
     if seleniumbase_backup.enabled():
-        method = 'seleniumbase_listing'
+        routes.append(('seleniumbase_listing', lambda: seleniumbase_backup.listing(url, _SESSION.page_ids)))
+    for method, fetch in routes:
+        route, page = listing_route(url, method)
+        if listing_failures.blocked(route):
+            trace.append({'method': method, 'success': False, 'error': 'failure_streak'})
+            continue
         _log_backup(method, 'start')
         try:
-            result = seleniumbase_backup.listing(url, _SESSION.page_ids)
-            trace.append({'method': method, 'success': True, 'status_code': 0})
-            _log_backup(method, 'success')
-            return dict(result, trace=trace)
+            result = fetch()
+            if not result.get('success') or result.get('error'):
+                raise browser_listing.EvidenceError('failed')
+            listing_failures.record(route, page, True)
+            trace.append({'method': method, 'success': True, 'status_code': result['status_code']})
+            _log_backup(method, 'success', result.get('status_code'))
+            return dict(result, method=method, trace=trace)
         except Exception as exc:
-            _log_backup(method, 'failure', reason=exc if isinstance(exc, browser_listing.EvidenceError) else 'failed')
-            trace.append({'method': method, 'success': False, 'error': seleniumbase_backup.failure(exc)})
+            listing_failures.record(route, page, False)
+            uc = method == 'uc_search_ssr'
+            status = getattr(_SESSION, 'status_code', 0) if uc else 0
+            _log_backup(method, 'failure', status, exc if isinstance(exc, browser_listing.EvidenceError) else 'failed')
+            trace.append({'method': method, 'success': False, 'status_code': status,
+                          'error': browser_api._safe_error(exc) if uc else seleniumbase_backup.failure(exc)})
     from seda.magalu.zenrows_client import request_url
     # The centralized client enforces enabled/dry-run/key and Brazil policy.
     for profile in ('premium_html', 'pdp_js_full'):
+        route, page = listing_route(url, profile)
+        if listing_failures.blocked(route):
+            trace.append({'method': 'zenrows_listing', 'profile': profile, 'error': 'failure_streak'})
+            continue
         _log_backup('zenrows_' + profile, 'start')
         status = None
         try:
@@ -323,14 +329,17 @@ def fetch_listing(url, timeout=None, *, primary):
                 prices = _zenrows_listing_prices(response.text)
                 if prices:
                     result = admit(response.text, url, _SESSION.page_ids, prices)
+                listing_failures.record(route, page, True)
                 _log_backup('zenrows_' + profile, 'success', response.status_code)
                 return dict(result, method='zenrows_listing', status_code=response.status_code, trace=trace)
             item['error'] = response.error
+            listing_failures.record(route, page, False)
             reason = response.error if response.error in {'key_missing', 'zenrows_disabled', 'zenrows_dry_run'} else 'failed'
             _log_backup('zenrows_' + profile, 'failure', response.status_code, reason)
             if response.error in {'key_missing', 'zenrows_disabled', 'zenrows_dry_run'}:
                 break
         except Exception as exc:
+            listing_failures.record(route, page, False)
             _log_backup('zenrows_' + profile, 'failure', status)
             trace.append({'method': 'zenrows_listing', 'profile': profile, 'error': browser_api._safe_error(exc)})
     return {'success': False, 'text': '', 'status_code': 0, 'method': 'mode3_backups',
@@ -339,6 +348,7 @@ def fetch_listing(url, timeout=None, *, primary):
 
 def close_browser():
     global _SESSION
+    listing_failures.failed.clear()
     current, _SESSION = _SESSION, None
     if current is not None:
         current.close()

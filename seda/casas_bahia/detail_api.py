@@ -9,6 +9,7 @@ from pathlib import Path
 import requests
 
 from ._net import is_retryable_exc, request_with_retry, retry_after_seconds, sleep_backoff, throttle
+from . import tv_coverage
 from .ldy_sku_contract import (
     BRAND_FIELD as CASAS_LDY_BRAND_FIELD,
     EVIDENCE_FIELD as CASAS_LDY_EVIDENCE_FIELD,
@@ -61,7 +62,12 @@ def fetch_product_source(sku_id, timeout=None):
             }
         last_error = f"cache_invalid_payload:{cache_error}"
     attempts = _product_source_attempts()
+    from .tv_coverage import detail_failures
     for attempt in attempts:
+        route = "product_source_" + attempt
+        if detail_failures.blocked(route):
+            last_error = "failure_streak"
+            continue
         retry_env = (
             "SEDA_CASAS_BAHIA_PRODUCT_SOURCE_ZENROWS_RETRIES"
             if attempt == "zenrows"
@@ -89,6 +95,7 @@ def fetch_product_source(sku_id, timeout=None):
                 if payload_error:
                     last_error = f"{result.get('method', attempt)}_invalid_payload:{payload_error}"
                     continue
+                detail_failures.record(route, sku_id, True)
                 _write_product_source_cache(sku_id, data)
                 detail = _product_source_detail(data)
                 return {
@@ -98,6 +105,7 @@ def fetch_product_source(sku_id, timeout=None):
                     "headers": result.get("headers") or {},
                 }
             last_error = result.get("error", "unknown")
+        detail_failures.record(route, sku_id, False)
     return {"success": False, "error": last_error}
 
 def _product_source_cache_path(sku_id):
@@ -608,7 +616,11 @@ def fetch_freight(sku_id, seller_id, zipcode=None, timeout=None, referer_url=Non
             except ValueError:
                 last_error = "invalid_json"
                 continue
-            return {"success": True, "detail": _freight_detail(data), "method": f"{transport}_freight_api"}
+            detail = _freight_detail(data)
+            if not detail:
+                last_error = "freight_calculation_error"
+                continue
+            return {"success": True, "detail": detail, "method": f"{transport}_freight_api"}
         if attempt < retries and retryable:
             sleep_backoff(attempt, retry_after=retry_after)
             continue
@@ -823,14 +835,16 @@ def fetch_similar_names(product_id, sku_id=None, current_product=None, timeout=N
                  if title and _is_relevant_title(title)]
         return {"success": True, "names": names[:20], "source_count": len(products), "filtered_count": len(names)}
     error, data, method = "", None, "casas_bahia_recs_api"
+    from .tv_coverage import detail_failures
     try:
-        request = lambda: session.post(RECS_API, json=body, headers=_headers(),
-                                       timeout=min(timeout, 25) if browser_recovery.enabled() else timeout)
-        response = request() if browser_recovery.enabled() else request_with_retry(request, throttle_host="cb_recs")
-        if response.status_code != 200 or "json" not in response.headers.get("content-type", ""):
-            error = f"status_{response.status_code}"
+        if detail_failures.blocked("recs_direct"):
+            error = "failure_streak"
         else:
-            data = response.json()
+            response = session.post(RECS_API, json=body, headers=_headers(), timeout=min(timeout, 25))
+            if response.status_code != 200 or "json" not in response.headers.get("content-type", ""):
+                error = f"status_{response.status_code}"
+            else:
+                data = response.json()
     except Exception as exc:
         error = type(exc).__name__
     finally:
@@ -838,6 +852,7 @@ def fetch_similar_names(product_id, sku_id=None, current_product=None, timeout=N
     if not error and (not isinstance(data, dict) or not isinstance(data.get("data"), dict)
                       or not isinstance(data["data"].get("products"), list)):
         error = "invalid_recommendations_payload"
+    detail_failures.record("recs_direct", product_id, not error)
     if error and browser_recovery.enabled():
         result = browser_recovery.fetch(RECS_API, method="POST", body=body, headers=_headers(), label="recs")
         if result.get("success"):
@@ -941,7 +956,12 @@ def _freight_detail(data):
     if not delivery and isinstance(data, dict):
         error = data.get("error") if isinstance(data.get("error"), dict) else {}
         message = _known_text(error.get("message"))
-        if message and not _is_freight_calculation_error(message):
+        calculation_error = _is_freight_calculation_error(message)
+        if calculation_error and tv_coverage.enabled():
+            # Distinguish a failed quote from a verified response with no options.
+            if not pickup:
+                return {}
+        elif message and not calculation_error:
             delivery.append(message)
         elif pickup and not skipped_delivery:
             delivery.append(os.getenv("SEDA_CASAS_BAHIA_NO_DELIVERY_TEXT", "Entrega indisponivel para este CEP"))
@@ -952,7 +972,8 @@ def _freight_detail(data):
 
 def _is_freight_calculation_error(message):
     normalized = _normalize_ascii(message)
-    return "calculo de frete apresentou problemas" in normalized
+    return ("calculo de frete apresentou problemas" in normalized
+            or (tv_coverage.enabled() and "timeout ao chamar api de frete" in normalized))
 
 def _is_normal_delivery_option(normalized_name):
     text = str(normalized_name or "").strip().lower()

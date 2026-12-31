@@ -23,6 +23,8 @@ def mode(monkeypatch):
     monkeypatch.setenv("SEDA_CASAS_BAHIA_LISTING_MODE", "3")
     monkeypatch.setenv("SEDA_CASAS_BAHIA_SELENIUMBASE", "1")
     monkeypatch.setattr(sb, "_SESSION", None)
+    monkeypatch.setattr(sb, "_FAILURES", sb.tv_coverage.Failures())
+    monkeypatch.setattr(sb.tv_coverage.listing_failures, "failed", {})
     monkeypatch.setattr(search_fallback, "_SESSION", None)
     monkeypatch.setattr(browser_api, "_SESSION", None)
     monkeypatch.setattr(sb, "SeleniumBaseSession", Mock(side_effect=AssertionError("external browser")))
@@ -82,7 +84,7 @@ def test_worker_uses_lab_chrome_conditions(monkeypatch):
     monkeypatch.setitem(sys.modules, "seleniumbase_isolation", guard)
     monkeypatch.setitem(sys.modules, "casas_browser_search", search)
     monkeypatch.setattr(worker, "check_runtime", Mock())
-    monkeypatch.setattr(worker, "observe", lambda _: list)
+    monkeypatch.setattr(worker, "observe", lambda _: (list, None))
     monkeypatch.setattr(worker, "emit", Mock())
     home = "https://www.casasbahia.com.br/"
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(dict(op="fetch", url=home)) + '\n{"op":"search_casas"}\n'))

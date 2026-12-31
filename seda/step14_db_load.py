@@ -29,6 +29,8 @@ def _main(root):
     rows = read_csv(csv_path)
     _validate_source_context(rows, csv_path)
     _validate_db_csv_schema(rows, csv_path)
+    from .casas_bahia.tv_coverage import validate_ranks
+    validate_ranks(rows, _active_retailer())
     truncate_requested = _env_flag("SEDA_DB_TRUNCATE_BEFORE_LOAD")
     replace_retailer = _env_flag("SEDA_DB_REPLACE_RETAILER_BEFORE_LOAD")
     if truncate_requested and replace_retailer:

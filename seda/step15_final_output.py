@@ -131,6 +131,8 @@ def _main(root):
         )
     now = _run_datetime()
     output_rows = [_format_row(row, now) for row in rows]
+    from .casas_bahia.tv_coverage import validate_ranks
+    validate_ranks(output_rows, _active_retailer())
     output = Path(os.getenv("SEDA_FINAL_OUTPUT_CSV", str(root / "output" / "final_output.csv")))
     columns = final_output_columns()
     write_csv(output, output_rows, columns=columns)

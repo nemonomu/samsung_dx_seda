@@ -14,6 +14,7 @@ from seda.step00_config import run_root
 
 from .browser_api_document import navigation_error
 from .browser_recovery import enabled as mode3_enabled
+from . import tv_coverage
 from .detail_api import _freight_detail, _is_freight_calculation_error
 from .diagnostics import Span, trace
 
@@ -93,8 +94,14 @@ async def run(args):
                     else:
                         raise
             if warmup_ready and not args.native_only:
-                for offset in range(0, len(targets), args.batch_size):
-                    batch = targets[offset : offset + args.batch_size]
+                if args.batch_size <= 0:
+                    raise ValueError("batch_size must be positive")
+                offset = consecutive = 0
+                switch_on_streak = tv_coverage.enabled() and args.native_fallback
+                while offset < len(targets):
+                    size = min(args.batch_size, tv_coverage.FAILURE_LIMIT - consecutive) if switch_on_streak else args.batch_size
+                    batch = targets[offset : offset + size]
+                    offset += len(batch)
                     result = await _fetch_batch(page, batch, args)
                     status_counts = Counter(str(item.get("status", "unknown")) for item in result.get("items", []))
                     stats.update(
@@ -103,17 +110,27 @@ async def run(args):
                         cdp_has_cvip=int(bool(result.get("hasCvip"))),
                         cdp_has_cvip_cep=int(bool(result.get("hasCvipCep"))),
                     )
-                    for item in result.get("items", []):
+                    items = result.get("items", [])
+                    if switch_on_streak:
+                        # Concurrent requests can finish in a different order from the listing.
+                        items = sorted(items, key=lambda item: item["row_index"])
+                    for item in items:
                         if item.get('status') == 404:
                             terminal_404.add(item.get('row_index'))
+                        before = stats["failed"]
                         _merge_result(rows, item, stats, errors)
+                        consecutive = consecutive + 1 if stats["failed"] > before else 0
                     print(
                         "[casas_freight_cdp] "
-                        f"{min(offset + len(batch), len(targets))}/{len(targets)} "
+                        f"{offset}/{len(targets)} "
                         f"updated={stats['updated']} failed={stats['failed']} "
                         f"statuses={_status_summary(status_counts)}"
                     )
-                    if args.fail_fast_failures and stats["updated"] == 0 and stats["failed"] >= args.fail_fast_failures:
+                    if switch_on_streak and consecutive >= tv_coverage.FAILURE_LIMIT:
+                        stats["switched_after_consecutive_failures"] = consecutive
+                        print(f"[casas_freight_cdp] {consecutive} consecutive failures, switching to native", flush=True)
+                        break
+                    if not switch_on_streak and args.fail_fast_failures and stats["updated"] == 0 and stats["failed"] >= args.fail_fast_failures:
                         if args.native_fallback:
                             print("[casas_freight_cdp] switching to native freight fallback", flush=True)
                         else:
@@ -127,7 +144,7 @@ async def run(args):
                 else:
                     native_targets = [
                         target for target in targets
-                        if not str(rows[target["row_index"]].get("delivery_availability") or "").strip()
+                        if _needs_shipping(rows[target["row_index"]])
                     ]
                 stats['native_skipped_404'] = sum(target['row_index'] in terminal_404 for target in native_targets)
                 for target in native_targets:
@@ -163,6 +180,7 @@ async def run(args):
 
 
 async def _native_backfill(page, rows, targets, args, stats, errors, *, fresh_page=None):
+    consecutive = 0
     total = len(targets)
     if args.native_limit:
         targets = targets[: args.native_limit]
@@ -185,7 +203,9 @@ async def _native_backfill(page, rows, targets, args, stats, errors, *, fresh_pa
         row = rows[target["row_index"]]
         had_cdp_failure = "freight_cdp_failed:" in str(row.get("parse_status") or "")
         updated_before = stats['updated']
+        failed_before = stats['failed']
         _merge_result(rows, item, stats, errors)
+        consecutive = consecutive + 1 if stats["failed"] > failed_before else 0
         if had_cdp_failure and stats['updated'] > updated_before:
             stats["failed"] = max(0, stats["failed"] - 1)
             _drop_row_errors(errors, target.get("row_index"))
@@ -197,6 +217,13 @@ async def _native_backfill(page, rows, targets, args, stats, errors, *, fresh_pa
             f"updated={stats['updated']} failed={stats['failed']}",
             flush=True,
         )
+        if tv_coverage.enabled() and consecutive >= tv_coverage.FAILURE_LIMIT:
+            stats["native_remaining_after_streak"] = len(targets) - position
+            for remaining in targets[position:]:
+                _append_status(rows[remaining["row_index"]], "freight_native_unverified:failure_streak")
+            print(f"[casas_freight_cdp_native] consecutive failures={consecutive} "
+                  f"unverified={len(targets) - position}", flush=True)
+            break
 
 
 @trace('native_freight_product')
@@ -524,10 +551,18 @@ def _failed_batch(batch, error):
     }
 
 
+def _needs_shipping(row):
+    if not str(row.get("delivery_availability") or "").strip():
+        return True
+    return (tv_coverage.enabled() and not str(row.get("pick_up_availability") or "").strip()
+            and any(t.startswith("pickup_api_failed:") and t != "pickup_api_failed:empty_pickup"
+                    for t in str(row.get("parse_status") or "").split("+")))
+
+
 def _targets(rows, args):
     targets = []
     for index, row in enumerate(rows):
-        if not args.force and str(row.get("delivery_availability") or "").strip():
+        if not args.force and not _needs_shipping(row):
             continue
         sku_id = _sku_id_from_url(row.get("product_url", "")) or _numeric(row.get("item", ""))
         seller_id = _numeric(row.get("seller_id", ""))
@@ -552,8 +587,32 @@ def _merge_result(rows, item, stats, errors):
     index = item.get("row_index")
     row = rows[index]
     status = item.get("status")
+    text = item.get("text") or ""
+    if tv_coverage.enabled() and item.get("ok"):
+        try:
+            detail = _freight_detail(json.loads(text))
+        except ValueError:
+            detail = None
+        if not detail:
+            reason = "invalid_json" if detail is None else "calculation_error"
+            stats.update(failed=1)
+            _append_status(row, f"freight_cdp_failed:{reason}")
+            return
+    else:
+        detail = _detail_from_text(text)
+    if tv_coverage.enabled() and str(row.get("delivery_availability") or "").strip() and _needs_shipping(row):
+        pickup = detail.get("pick_up_availability")
+        if pickup:
+            _merge_detail(row, {"pick_up_availability": pickup})
+            _append_status(row, "freight_cdp_pickup_ok")
+            stats.update(updated=1)
+        elif item.get("ok"):
+            stats.update(empty=1)
+        else:
+            stats.update(failed=1)
+            _append_status(row, f"freight_cdp_failed:status_{status}")
+        return
     if not item.get("ok"):
-        detail = _detail_from_text(item.get("text") or "")
         if detail.get("delivery_availability"):
             _merge_detail(row, detail)
             _append_status(row, f"freight_cdp_unavailable:status_{status}")
@@ -573,7 +632,6 @@ def _merge_result(rows, item, stats, errors):
             }
         )
         return
-    detail = _detail_from_text(item.get("text") or "")
     if not detail:
         stats.update(failed=1)
         _append_status(row, "freight_cdp_failed:invalid_json")
@@ -597,7 +655,7 @@ def _detail_from_text(text):
 
 def _merge_detail(row, detail):
     for key, value in detail.items():
-        if value:
+        if value and not (tv_coverage.enabled() and str(row.get(key) or "").strip()):
             row[key] = value
     row["fetch_method"] = _append_token(row.get("fetch_method", ""), "casas_bahia_freight_cdp")
 

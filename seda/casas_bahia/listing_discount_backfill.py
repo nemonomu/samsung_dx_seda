@@ -33,6 +33,7 @@ def default_output():
 
 def run(args):
     from .browser_recovery import enabled
+    from . import tv_coverage
     mode3 = enabled()
     rows = read_csv(args.input)
     stats = Counter(rows=len(rows))
@@ -61,7 +62,8 @@ def run(args):
         if mode3:
             print(f"[seda] casas discount {index}/{len(rows)} sku={sku_id} seller={seller_id} start", flush=True)
         cache_key = (sku_id, seller_id)
-        if cache_key not in cache:
+        cached = cache_key in cache
+        if not cached:
             cache[cache_key] = fetch_discount_type(sku_id, seller_id, timeout=args.timeout)
         result = cache[cache_key]
         if mode3:
@@ -70,8 +72,9 @@ def run(args):
         if not result.get("success"):
             stats.update(failed=1)
             errors.append({"row": index, "sku_id": sku_id, "seller_id": seller_id, "error": result.get("error", "")})
-            failure_streak += 1
-            if mode3 and failure_streak >= 3:
+            if not cached or not tv_coverage.enabled():
+                failure_streak += 1
+            if mode3 and failure_streak >= (tv_coverage.FAILURE_LIMIT if tv_coverage.enabled() else 3):
                 stats.update(stopped_failure_streak=1, not_attempted_after_stop=len(rows) - index)
                 break
             continue

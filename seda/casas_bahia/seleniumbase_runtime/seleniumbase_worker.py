@@ -1,5 +1,6 @@
 """Dedicated SeleniumBase process. Observe only responses requested by the storefront."""
 import base64
+import asyncio
 import contextlib
 import json
 import os
@@ -69,7 +70,7 @@ def observe(cdp):
             accepted[event.request_id] = entry[1]
 
     async def finished(event, tab):
-        key = accepted.pop(event.request_id, None)
+        key = accepted.get(event.request_id)
         if key:
             target = responses
             try:
@@ -79,6 +80,21 @@ def observe(cdp):
                     target.append((key, payload))
             except Exception:
                 pass  # Missing browser bodies leave the existing recovery paths in charge.
+            finally:
+                accepted.pop(event.request_id, None)
+
+    def failed(event, *_):
+        pending.pop(event.request_id, None)
+        accepted.pop(event.request_id, None)
+
+    async def wait_shipping():
+        # Keep the CDP event loop running until in-flight freight/pickup bodies arrive.
+        deadline = asyncio.get_running_loop().time() + int(os.getenv("SEDA_CASAS_BAHIA_FREIGHT_REQUEST_TIMEOUT_MS", "30000")) / 1000
+        while asyncio.get_running_loop().time() < deadline:
+            keys = [key for _, key in pending.values()] + list(accepted.values())
+            if not any(key[0] in {"freight", "pickup"} for key in keys):
+                return
+            await asyncio.sleep(0.1)
 
     def reset():
         nonlocal responses
@@ -90,8 +106,9 @@ def observe(cdp):
     cdp.add_handler(network.RequestWillBeSent, requested)
     cdp.add_handler(network.ResponseReceived, received)
     cdp.add_handler(network.LoadingFinished, finished)
+    cdp.add_handler(network.LoadingFailed, failed)
     cdp.loop.run_until_complete(cdp.page.send(network.enable()))
-    return reset
+    return reset, wait_shipping
 
 
 def check_runtime():
@@ -152,13 +169,14 @@ def run():
                 else:
                     if reset is None:
                         sb.activate_cdp_mode(item["url"])
-                        reset = observe(sb.cdp)
+                        reset, wait_shipping = observe(sb.cdp)
                     else:
                         sb.cdp.open(item["url"])
                     sb.sleep(3)
                 if item.get("detail"):
                     with contextlib.suppress(Exception):
                         load_reviews(sb, responses)
+                    sb.cdp.loop.run_until_complete(wait_shipping())
                 emit(status="ok", final=sb.cdp.get_current_url(),
                      raw=sb.cdp.get_page_source(include_shadow_dom=False), responses=responses)
             except Exception as exc:

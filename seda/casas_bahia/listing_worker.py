@@ -38,6 +38,7 @@ def run_steps(module_names):
 
     from seda.common.retailer_runner import configure_retailer
     from seda.casas_bahia.listing_modes import close_browsers, selected_mode
+    from seda.casas_bahia.tv_coverage import IncompleteListing
 
     if selected_mode() not in {"3", "4"}:
         raise ValueError("casas_listing_worker_requires_mode_3_or_4")
@@ -49,15 +50,24 @@ def run_steps(module_names):
 
             print(f"[seda] casas mode=3 preflight zenrows={preflight_error() or 'configured'} "
                   f"db_config={'present' if db_config() else 'missing'} network=false", flush=True)
+        incomplete = {}
         for module_name in modules:
             run_id, common_module, is_listing = ALLOWED_MODULES[module_name]
+            if run_id in incomplete:
+                continue
             print(f"[run] in_process {module_name} run_id={run_id} shared_listing_browser=true", flush=True)
             with _run_context(run_id):
                 module = importlib.import_module(common_module)
                 if is_listing:
-                    module.main(retain_browser=True)
+                    try:
+                        module.main(retain_browser=True)
+                    except IncompleteListing as exc:
+                        incomplete[run_id] = str(exc)
+                        print(str(exc), flush=True)
                 else:
                     module.main()
+        if incomplete:
+            raise IncompleteListing(" | ".join(incomplete.values()))
     finally:
         # Normal completion, listing failure, target failure and interruption all
         # release this worker's browser once; other collection processes remain

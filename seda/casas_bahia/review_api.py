@@ -25,6 +25,7 @@ def fetch_reviews(product_id, limit=None, timeout=None, referer_url=None):
 
 
 def _fetch_reviews(session, product_id, limit=None, timeout=None, referer_url=None):
+    from .tv_coverage import detail_call
     limit = int(limit or os.getenv("SEDA_CASAS_BAHIA_REVIEW_LIMIT", "20"))
     timeout = int(timeout or os.getenv("SEDA_TIMEOUT", "60"))
     collected = []
@@ -46,14 +47,16 @@ def _fetch_reviews(session, product_id, limit=None, timeout=None, referer_url=No
             return {"success": False, "partial_validated": bool(general), "general": general,
                     "reviews": collected, "error": "review_page_limit", "method": "+".join(fetch_methods),
                     "review_items_seen": seen, "zenrows_requested": zenrows_requested, "headers": result_headers}
-        page_result = (_fetch_review_page_browser(product_id, page, page_size) if browser_selected else
-                       _fetch_review_page_direct(session, product_id, page, page_size, min(timeout, 25) if mode3 else timeout))
+        page_result = (detail_call("review_browser", product_id, _fetch_review_page_browser, product_id, page, page_size)
+                       if browser_selected else detail_call("review_direct", product_id, _fetch_review_page_direct,
+                                                            session, product_id, page, page_size,
+                                                            min(timeout, 25) if mode3 else timeout))
         page_method = page_result.get("method", "casas_bahia_reviews_api")
         if page_method not in fetch_methods:
             fetch_methods.append(page_method)
         if mode3 and not page_result.get("success") and not browser_selected:
             direct_error = page_result.get("error", "direct_unknown")
-            page_result = _fetch_review_page_browser(product_id, page, page_size)
+            page_result = detail_call("review_browser", product_id, _fetch_review_page_browser, product_id, page, page_size)
             browser_selected = page_result.get("success") is True
             if not browser_selected:
                 page_result["error"] = _combined_errors(direct_error, page_result.get("error", "browser_unknown"))
@@ -62,7 +65,8 @@ def _fetch_reviews(session, product_id, limit=None, timeout=None, referer_url=No
         if not page_result.get("success") and not zenrows_attempted:
             previous_error = page_result.get("error", "unknown")
             zenrows_attempted = True
-            fallback_result = _fetch_review_page_zenrows(
+            fallback_result = detail_call(
+                "review_zenrows", product_id, _fetch_review_page_zenrows,
                 product_id,
                 page,
                 page_size,

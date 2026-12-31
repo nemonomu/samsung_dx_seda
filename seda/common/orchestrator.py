@@ -131,6 +131,15 @@ def step_complete(step, *, recover=True):
         if step.name in {"main_list", "bsr_list"}:
             manifest_root = "bsr" if step.name == "bsr_list" else "main"
             manifest = _read_json(root / manifest_root / "manifest.json")
+            if getattr(step, "module", "").startswith("seda.casas_bahia."):
+                from seda.casas_bahia import tv_coverage
+                if tv_coverage.enabled() and (
+                    manifest.get("publication_policy") != "contiguous_tv"
+                    or not manifest.get("complete") or manifest.get("failures")
+                    or manifest.get("filtered_unique_count", 0) < tv_coverage.target(manifest_root)
+                    or not path.exists() or csv_count(path) != manifest.get("rows")
+                ):
+                    return False, f"{label} incomplete Casas TV ranks"
             if manifest.get("retailers") == ["magalu"]:
                 failures = manifest.get("failures")
                 if manifest.get("complete") is False or failures:

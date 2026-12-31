@@ -49,6 +49,10 @@ def main():
         seen[row_key] = row
         final_rows.append(row)
 
+    from .casas_bahia.tv_coverage import validate_ranks
+    from .step00_config import selected_retailers
+    if selected_retailers() == ["casas_bahia"]:
+        validate_ranks(final_rows, "casas_bahia")
     output = root / "output" / "seda_final_targets.csv"
     write_csv(output, final_rows, columns=OUTPUT_COLUMNS)
     print(f"[seda] wrote {output} rows={len(final_rows)}")

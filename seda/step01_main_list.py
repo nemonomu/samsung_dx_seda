@@ -540,6 +540,8 @@ def _casas_listing_threshold(run_id, filtered_unique_count, failures, complete):
 
 
 def _main_once():
+    from .casas_bahia import tv_coverage
+
     run_id = os.getenv("SEDA_RUN_ID", "main").strip().lower()
     root = run_root() / run_id
     rows = []
@@ -548,7 +550,10 @@ def _main_once():
     rank_offsets = {}
     retailer_unique_seen = {}
     attempted_pages = []
-    target = unique_target(run_id)
+    ranked_tv = (selected_retailers() == ["casas_bahia"] and run_id in {"main", "bsr"}
+                 and tv_coverage.enabled())
+    target = tv_coverage.target(run_id) if ranked_tv else unique_target(run_id)
+    retry_history = []
     no_growth_limit = int(os.getenv("SEDA_UNIQUE_NO_GROWTH_LIMIT", "5"))
     for retailer_key in selected_retailers():
         config = RETAILERS[retailer_key]
@@ -563,7 +568,10 @@ def _main_once():
         unique_seen = set()
         retailer_unique_seen[retailer_key] = unique_seen
         no_growth_pages = 0
-        for page in page_numbers(run_id):
+        pages = page_numbers(run_id)
+        if ranked_tv:
+            pages = tv_coverage.pages(run_id, pages, max_pages(run_id == "bsr"), failures, retry_history)
+        for page in pages:
             url = page_url(config, page, run_id=run_id)
             attempted_pages.append(page)
             if retailer_key == "casas_bahia":
@@ -571,6 +579,8 @@ def _main_once():
             before_unique = len(unique_seen)
             raw_path = root / "raw" / retailer_key / f"page_{page:03d}.html"
             reuse_raw = os.getenv("SEDA_REUSE_RAW", "0").lower() in {"1", "true", "yes", "y"}
+            if ranked_tv and retry_history and retry_history[-1]["page"] == page:
+                reuse_raw = False
             raw_text = ""
             if reuse_raw and raw_path.exists():
                 raw_text = raw_path.read_text(encoding="utf-8", errors="ignore")
@@ -665,6 +675,12 @@ def _main_once():
                         )
                     continue
             parsed = parse_listing(text, config.name, config.base_url, url, run_id=run_id)
+            if ranked_tv and not parsed:
+                failures.append({"retailer": config.name, "page": page, "url": url,
+                                 "error": "empty_tv_page", "attempts": attempts})
+                _casas_listing_diagnostic_event("page_end", page, False, 0, len(unique_seen),
+                                               "empty_tv_page", attempts)
+                continue
             magalu_stats = _magalu_next_listing_stats(text, len(parsed)) if config.name == "Magalu" else {}
             magalu_trace_stats = _magalu_transport_trace_stats(attempts) if config.name == "Magalu" else {}
             magalu_validation_error = (
@@ -815,6 +831,12 @@ def _main_once():
         )
         if casas_fail_closed else {}
     )
+    if ranked_tv:
+        count = threshold["filtered_unique_count"]
+        complete = not failures and count >= target
+        threshold.update(minimum_unique_required=target, threshold_met=count >= target,
+                         downstream_allowed=complete, accepted_with_failures=False,
+                         recovered_page_attempts=retry_history, publication_policy="contiguous_tv")
     if legacy_mode_one:
         # 1290145 Mode 1 published any nonempty Casas result and proceeded,
         # regardless of failed pages. Preserve evidence without inventing a
@@ -883,6 +905,11 @@ def _main_once():
     if "casas_bahia" in selected_retailers():
         _casas_listing_diagnostic_event("manifest_ready", manifest)
     print(f"[seda] wrote {output_path} rows={len(rows)}")
+    if ranked_tv and not complete:
+        raise tv_coverage.IncompleteListing(
+            f"[seda] {run_id} Casas Bahia incomplete unique={count}/{target} "
+            f"unresolved_pages={_listing_failed_pages(manifest)} partial={output_path}"
+        )
     if accepted_with_failures:
         print(
             f"[seda] {run_id} Casas Bahia listing accepted with failures "

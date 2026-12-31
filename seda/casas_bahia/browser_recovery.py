@@ -4,6 +4,8 @@ import os
 import threading
 import time
 
+from . import tv_coverage
+
 _SESSION = None
 _LOCK = threading.RLock()
 
@@ -28,7 +30,7 @@ class _Session:
         from . import browser_api as api, browser_api_document as document, _net
         from .browser_probe_session import ProbeBrowserSession
 
-        if self.start_error or self.failures.get(label, 0) >= 3:
+        if self.start_error or self.failures.get(label, 0) >= (tv_coverage.FAILURE_LIMIT if tv_coverage.enabled() else 3):
             return {"success": False, "error": self.start_error or "browser_recovery_circuit_open"}
         try:
             if self.browser is None:
@@ -114,7 +116,7 @@ def fetch_product_html(url):
         session = _SESSION
         if session is None or session.frame is None or session.start_error:
             return {"error": "no_browser_session"}
-        if session.failures.get("pdp_html", 0) >= 3:
+        if session.failures.get("pdp_html", 0) >= (tv_coverage.FAILURE_LIMIT if tv_coverage.enabled() else 3):
             return {"error": "browser_recovery_circuit_open"}
         try:
             throttle("www.casasbahia.com.br")

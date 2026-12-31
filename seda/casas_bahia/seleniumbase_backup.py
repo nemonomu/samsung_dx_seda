@@ -9,17 +9,16 @@ import threading
 from urllib.parse import parse_qs, urlsplit
 
 from seda.parsers import sku_from_url
-from seda.step00_config import product_line
-from . import browser_listing, browser_recovery, search_fallback
+from . import browser_listing, search_fallback, tv_coverage
 
 RUNTIME = Path(__file__).with_name("seleniumbase_runtime")
 _SESSION = None
 _START_ERROR = ""
+_FAILURES = tv_coverage.detail_failures
 
 
 def enabled():
-    return (browser_recovery.enabled() and product_line() == "TV"
-            and os.getenv("SEDA_CASAS_BAHIA_SELENIUMBASE") == "1")
+    return tv_coverage.enabled()
 
 
 def interpreter():
@@ -89,11 +88,16 @@ class SeleniumBaseSession:
             self.process.stdout.close()
 
 
-def close_browser():
+def _close_session():
     global _SESSION, _START_ERROR
     session, _SESSION, _START_ERROR = _SESSION, None, ""
     if session:
         session.close()
+
+
+def close_browser():
+    _FAILURES.failed.clear()
+    _close_session()
 
 
 atexit.register(close_browser)
@@ -130,25 +134,33 @@ def _check_page(page):
 
 
 def failure(exc):
-    if isinstance(exc, browser_listing.EvidenceError) and str(exc) in {"access_denied", "redirect_loop", "requested_page_mismatch"}:
+    if isinstance(exc, browser_listing.EvidenceError) and str(exc) in {
+            "access_denied", "redirect_loop", "requested_page_mismatch", "seleniumbase_circuit_open"}:
         return str(exc)
     return type(exc).__name__
 
 
 def _validated(url, parse, *, detail=False):
+    if detail and _FAILURES.blocked("seleniumbase_detail"):
+        raise browser_listing.EvidenceError("seleniumbase_circuit_open")
     for attempt in range(3):
         try:
             page = _open(url, detail=detail)
             _check_page(page)
-            return parse(page)
+            result = parse(page)
+            if detail:
+                _FAILURES.record("seleniumbase_detail", sku_from_url(url), True)
+            return result
         except Exception as exc:
             print(f"[seda] casas mode=3 seleniumbase stage={'detail' if detail else 'listing'} "
                   f"attempt={attempt + 1} error={failure(exc)}", flush=True)
             if _START_ERROR:
                 raise
             if isinstance(exc, (queue.Empty, OSError, RuntimeError, json.JSONDecodeError)):
-                close_browser()
+                _close_session()
             if attempt == 2:
+                if detail:
+                    _FAILURES.record("seleniumbase_detail", sku_from_url(url), False)
                 raise
 
 

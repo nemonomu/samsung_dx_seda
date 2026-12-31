@@ -39,7 +39,14 @@ def fetch_listing(url, timeout=None, mode=None):
         from .browser_api import fetch_listing as fetch_browser_api
         from .search_fallback import fetch_listing as fetch_backup
 
-        return fetch_backup(url, timeout=timeout, primary=fetch_browser_api(url, timeout=timeout))
+        from .tv_coverage import listing_failures, listing_route
+        route, page = listing_route(url, "uc_api")
+        if listing_failures.blocked(route):
+            primary = {"success": False, "trace": [{"method": "uc_api", "error": "failure_streak"}]}
+        else:
+            primary = fetch_browser_api(url, timeout=timeout)
+            listing_failures.record(route, page, primary.get("success") and not primary.get("error"))
+        return fetch_backup(url, timeout=timeout, primary=primary)
     if selected == "4":
         from .browser_api_url_first import fetch_listing as fetch_url_first
 

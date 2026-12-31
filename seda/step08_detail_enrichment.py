@@ -962,6 +962,7 @@ def _merge_casas_bahia_apis(row, *, trace_rows=None, row_index=0, price_cache=No
 
     try:
         from .casas_bahia.detail_api import fetch_freight, fetch_pickup, fetch_product_source, fetch_similar_names
+        from .casas_bahia import tv_coverage
 
         if (
             os.getenv("SEDA_CASAS_BAHIA_PRODUCT_SOURCE_API", "1").lower()
@@ -1037,6 +1038,9 @@ def _merge_casas_bahia_apis(row, *, trace_rows=None, row_index=0, price_cache=No
                 row["parse_status"] = _append_token(
                     row.get("parse_status", ""), f"casas_detail_price_api_error:{type(exc).__name__}"
                 )
+            # Price recovery may have just verified the listing's missing seller.
+            if _is_casas_bahia_tv_row(row):
+                seller_id = row.get("seller_id", "")
 
         if (
             os.getenv("SEDA_CASAS_BAHIA_FREIGHT_API", "1").lower()
@@ -1044,7 +1048,11 @@ def _merge_casas_bahia_apis(row, *, trace_rows=None, row_index=0, price_cache=No
             and (not (mode11 or mode3) or bool(seller_id))
             and not _skip_casas_sku_api(row, sku_id, "freight_api")
         ):
-            freight = fetch_freight(sku_id, seller_id, referer_url=row.get("product_url", ""))
+            if tv_coverage.enabled():
+                freight = tv_coverage.detail_call("freight", (sku_id, seller_id), fetch_freight,
+                                                  sku_id, seller_id, referer_url=row.get("product_url", ""))
+            else:
+                freight = fetch_freight(sku_id, seller_id, referer_url=row.get("product_url", ""))
             if freight.get("success"):
                 _merge_non_empty(row, freight.get("detail") or {})
                 row["fetch_method"] = _append_token(row.get("fetch_method", ""), freight.get("method", "casas_bahia_freight_api"))
@@ -1060,7 +1068,10 @@ def _merge_casas_bahia_apis(row, *, trace_rows=None, row_index=0, price_cache=No
             and (not (mode11 or mode3) or bool(seller_id))
             and not _skip_casas_sku_api(row, sku_id, "pickup_api")
         ):
-            pickup = fetch_pickup(sku_id, seller_id)
+            if tv_coverage.enabled():
+                pickup = tv_coverage.detail_call("pickup", (sku_id, seller_id), fetch_pickup, sku_id, seller_id)
+            else:
+                pickup = fetch_pickup(sku_id, seller_id)
             if pickup.get("success"):
                 _merge_non_empty(row, pickup.get("detail") or {})
                 row["fetch_method"] = _append_token(row.get("fetch_method", ""), "casas_bahia_pickup_api")
@@ -1155,7 +1166,9 @@ def _recover_casas_seleniumbase(row, trace_rows, index):
     failed = ("product_source_failed:", "product_source_missing_identity", "casas_bahia_detail_api_error:",
               "freight_api_failed:", "pickup_api_failed:", "recs_api_failed:", "reviews_api_failed:",
               "reviews_api_error:", "reviews_partial:")
-    if not (pending(row) or not row.get("final_sku_price") or any(t in status for t in failed)
+    missing_shipping = any(not str(row.get(key) or "").strip()
+                           for key in ("delivery_availability", "pick_up_availability"))
+    if not (missing_shipping or pending(row) or not row.get("final_sku_price") or any(t in status for t in failed)
             or os.getenv("SEDA_CASAS_BAHIA_API_ENRICH", "1").lower() in {"0", "false", "no", "n"}
             or _casas_zenrows_missing_fields(row)):
         return
@@ -1182,7 +1195,7 @@ def _recover_casas_seleniumbase(row, trace_rows, index):
             extra = {}
             errors.append("invalid_supplementary_data")
         for key, value in extra.items():
-            if value and not work.get(key):
+            if value and not str(work.get(key) or "").strip():
                 work[key] = value
         try:
             review = seleniumbase_fields.reviews(state, responses, pid)
@@ -2497,7 +2510,8 @@ def _backfill_casas_zenrows_fields(
         fetch_pdp_fields_via_zenrows,
     )
 
-    failure_limit = _casas_zenrows_int_env(
+    from .casas_bahia import tv_coverage
+    failure_limit = tv_coverage.FAILURE_LIMIT if tv_coverage.enabled() else _casas_zenrows_int_env(
         "SEDA_CASAS_BAHIA_ZENROWS_FIELD_FAILURE_STREAK",
         3,
         minimum=1,
@@ -3676,6 +3690,8 @@ def main():
 
 
 def _run_detail_main(root, *, is_worker):
+    from .casas_bahia.tv_coverage import detail_failures
+    detail_failures.failed.clear()
     mode11 = os.getenv("SEDA_CASAS_BAHIA_LISTING_MODE", "").strip() == "1-1"
     mode11_price_cache = {}
     if not is_worker:

@@ -1,6 +1,7 @@
 """Recover Mode-3 quotes using original sellers or verified seller candidates."""
 import json
 import time
+from . import tv_coverage
 from urllib.parse import urlsplit, urlunsplit
 
 from .detail_price_recovery import PRICE_FIELDS, _positive_id, _identity, _safe_response, is_blank
@@ -116,7 +117,7 @@ class BrowserPriceFetcher:
 
         unavailable = {"success": False, "status_code": 0, "offers": []}
         diagnostic = {"stage": "prepare", "status": 0, "normalization": []}
-        if self.start_failed or self.failures >= 3:
+        if self.start_failed or (not tv_coverage.enabled() and self.failures >= 3):
             diagnostic["reason"] = "bootstrap_failure_reused" if self.start_failed else "failure_limit_reached"
             self._record_diagnostic(diagnostic)
             return unavailable
@@ -220,12 +221,19 @@ def _recover_row(row, cache, fetcher, append_token):
     if held:
         for field in ("original_sku_price", "final_sku_price", "savings"):
             work[field] = ""
-    if origin == "unknown":
+    route = getattr(fetcher, "route", None)
+    route = "price_" + (route if isinstance(route, str) else "browser")
+    streak = cache.setdefault("tv_price_failures", tv_coverage.Failures()) if tv_coverage.enabled() else None
+    if streak and streak.blocked(route):
+        result = _failed_result("failure_streak")
+    elif origin == "unknown":
         result = _failed_result("missing_listing_origin")
     elif not seller:
         result = _recover_without_seller(work, cache, fetcher)
     else:
         result = recover_rest_price_fields(work, cache=cache, fetcher=fetcher)
+    if streak and result.get("attempted"):
+        streak.record(route, row.get("product_url"), result["verified"])
     return _apply_quote(row, updated, result, append_token)
 
 
