@@ -74,11 +74,12 @@ def _fetch_rest(url, timeout):
 def close_browsers():
     from . import browser_api, browser_listing, browser_api_url_first, browser_listing_url_first
     from . import rest_url_first
-    from . import search_fallback
+    from . import search_fallback, seleniumbase_backup
 
     rest_url_first.clear_state()
 
-    for client in (browser_api, browser_listing, browser_api_url_first, browser_listing_url_first, search_fallback):
+    for client in (browser_api, browser_listing, browser_api_url_first, browser_listing_url_first,
+                   search_fallback, seleniumbase_backup):
         try:
             client.close_browser()
         except Exception as exc:

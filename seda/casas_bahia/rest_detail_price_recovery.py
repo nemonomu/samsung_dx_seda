@@ -84,7 +84,14 @@ def recover_rest_price_fields(row, *, cache=None, fetcher=None):
             response = {"success": False, "offers": [], "status_code": 0}
         if cache is not None:
             cache[request_key] = response
-    offers = [offer for offer in response["offers"] if isinstance(offer, dict)]
+    return _verify_quotes(row, identity, response["offers"], cache_hit=cache_hit,
+                          cache=cache, response=response)
+
+
+def _verify_quotes(row, identity, offers, *, cache_hit=False, cache=None, response=None):
+    """Validate normalized quotes. Page state has no HTTP response or REST cache."""
+    product_id, sku_id, seller_id = identity
+    offers = [offer for offer in offers if isinstance(offer, dict)]
     product_matches = [offer for offer in offers if _positive_id(offer.get("productId")) == product_id]
     sku_matches = [offer for offer in product_matches if _positive_id(offer.get("skuId")) == sku_id]
     matches = [offer for offer in sku_matches if not seller_id or _positive_id(offer.get("sellerId")) == seller_id]
@@ -93,9 +100,9 @@ def recover_rest_price_fields(row, *, cache=None, fetcher=None):
     evidence = {"product_id": product_id, "sku_id": sku_id, "seller_id": seller_id,
                 "offer_count": len(offers), "product_matches": len(product_matches),
                 "sku_matches": len(sku_matches), "seller_matches": len(matches)}
-    meta = {"attempted": not cache_hit, "cache_hit": cache_hit,
-            "status_code": response["status_code"], "evidence": evidence}
-    if not response["success"] or response["status_code"] != 200:
+    meta = {"attempted": response is not None and not cache_hit, "cache_hit": cache_hit,
+            "status_code": response["status_code"] if response is not None else 0, "evidence": evidence}
+    if response is not None and (not response["success"] or response["status_code"] != 200):
         code = response["status_code"]
         return _result(f"price_http_{code}" if code and code != 200 else "price_response_unavailable", **meta)
     if not offers:

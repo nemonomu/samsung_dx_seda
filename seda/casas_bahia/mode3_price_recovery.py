@@ -226,6 +226,12 @@ def _recover_row(row, cache, fetcher, append_token):
         result = _recover_without_seller(work, cache, fetcher)
     else:
         result = recover_rest_price_fields(work, cache=cache, fetcher=fetcher)
+    return _apply_quote(row, updated, result, append_token)
+
+
+def _apply_quote(row, updated, result, append_token, method=None):
+    origin, seller = _origin(row), _positive_id(row.get("seller_id"))
+    held = pending(row)
     filled = []
     success = result["verified"] and not is_blank(result["detail"].get("final_sku_price"))
     if success:
@@ -245,7 +251,7 @@ def _recover_row(row, cache, fetcher, append_token):
         updated["parse_status"] = append_token(updated["parse_status"], "casas_mode3_price_recovered")
         if not seller:
             updated["parse_status"] = append_token(updated["parse_status"], "casas_mode3_seller_discovered")
-        method = "casas_bahia_mode3_price_cache" if result["cache_hit"] else "casas_bahia_mode3_price_api"
+        method = method or ("casas_bahia_mode3_price_cache" if result["cache_hit"] else "casas_bahia_mode3_price_api")
         updated["fetch_method"] = append_token(row.get("fetch_method", ""), method)
     else:
         updated["parse_status"] = append_token(row.get("parse_status", ""),

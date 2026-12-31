@@ -18,6 +18,9 @@ seda/**/test/
 .mypy_cache/
 .ruff_cache/
 .venv/
+.venv-seleniumbase/
+seda/casas_bahia/seleniumbase_runtime/downloaded_files/
+seda/casas_bahia/seleniumbase_runtime/latest_logs/
 venv/
 *.sqlite
 *.db

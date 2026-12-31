@@ -850,6 +850,10 @@ def fetch_similar_names(product_id, sku_id=None, current_product=None, timeout=N
             or not isinstance(data["data"].get("products"), list)):
         return {"success": False, "error": "invalid_recommendations_payload"}
     products = data["data"]["products"]
+    return _similar_result(products, method)
+
+
+def _similar_result(products, method):
     names = [
         title
         for product in products

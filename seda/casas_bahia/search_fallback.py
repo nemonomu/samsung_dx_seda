@@ -295,6 +295,18 @@ def fetch_listing(url, timeout=None, *, primary):
                     exc if isinstance(exc, browser_listing.EvidenceError) else 'failed')
         trace.append({'method': 'uc_search_ssr', 'status_code': getattr(_SESSION, 'status_code', 0),
                       'error': browser_api._safe_error(exc), 'success': False})
+    from . import seleniumbase_backup
+    if seleniumbase_backup.enabled():
+        method = 'seleniumbase_listing'
+        _log_backup(method, 'start')
+        try:
+            result = seleniumbase_backup.listing(url, _SESSION.page_ids)
+            trace.append({'method': method, 'success': True, 'status_code': 0})
+            _log_backup(method, 'success')
+            return dict(result, trace=trace)
+        except Exception as exc:
+            _log_backup(method, 'failure', reason=exc if isinstance(exc, browser_listing.EvidenceError) else 'failed')
+            trace.append({'method': method, 'success': False, 'error': seleniumbase_backup.failure(exc)})
     from seda.magalu.zenrows_client import request_url
     # The centralized client enforces enabled/dry-run/key and Brazil policy.
     for profile in ('premium_html', 'pdp_js_full'):

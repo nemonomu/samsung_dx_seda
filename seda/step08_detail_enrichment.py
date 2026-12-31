@@ -1106,6 +1106,10 @@ def _merge_casas_bahia_apis(row, *, trace_rows=None, row_index=0, price_cache=No
         row["parse_status"] = _append_token(row.get("parse_status", ""), f"reviews_api_error:{type(exc).__name__}")
         return
     review_method = result.get("method", "casas_bahia_reviews_api")
+    _merge_casas_reviews(row, result, review_method, mode3_recovery())
+
+
+def _merge_casas_reviews(row, result, review_method, mode3_recovery):
     zenrows_requested = bool(result.get("zenrows_requested"))
     if zenrows_requested:
         row["parse_status"] = _append_token(
@@ -1118,13 +1122,13 @@ def _merge_casas_bahia_apis(row, *, trace_rows=None, row_index=0, price_cache=No
             row.get("parse_status", ""),
             f"reviews_cost:{cost}",
         )
-    if result.get("success") or (mode3_recovery() and result.get("partial_validated")):
+    if result.get("success") or (mode3_recovery and result.get("partial_validated")):
         general = result.get("general") or {}
         reviews = result.get("reviews") or []
         summary = result.get("summary") or general.get("summary", "")
         if summary and not row.get("summarized_review_content"):
             row["summarized_review_content"] = summary
-        if reviews and (not mode3_recovery() or len(reviews) >= _review_count(row.get("detailed_review_content"))):
+        if reviews and (not mode3_recovery or len(reviews) >= _review_count(row.get("detailed_review_content"))):
             row["detailed_review_content"] = compact_json(reviews)
             row["fetch_method"] = _append_token(row.get("fetch_method", ""), review_method)
             seen = int(result.get("review_items_seen") or len(reviews))
@@ -1141,6 +1145,72 @@ def _merge_casas_bahia_apis(row, *, trace_rows=None, row_index=0, price_cache=No
             row["parse_status"] = _append_token(row.get("parse_status", ""), "reviews_partial:" + result.get("error", "unknown"))
     else:
         row["parse_status"] = _append_token(row.get("parse_status", ""), f"reviews_api_failed:{result.get('error','unknown')}")
+
+
+def _recover_casas_seleniumbase(row, trace_rows, index):
+    from .casas_bahia import seleniumbase_backup, seleniumbase_fields
+    from .casas_bahia.mode3_prices import pending
+
+    status = str(row.get("parse_status") or "")
+    failed = ("product_source_failed:", "product_source_missing_identity", "casas_bahia_detail_api_error:",
+              "freight_api_failed:", "pickup_api_failed:", "recs_api_failed:", "reviews_api_failed:",
+              "reviews_api_error:", "reviews_partial:")
+    if not (pending(row) or not row.get("final_sku_price") or any(t in status for t in failed)
+            or os.getenv("SEDA_CASAS_BAHIA_API_ENRICH", "1").lower() in {"0", "false", "no", "n"}
+            or _casas_zenrows_missing_fields(row)):
+        return
+    method = "casas_seleniumbase_pdp"
+    try:
+        state, responses, detail, pid, sku = seleniumbase_backup.product(row)
+        work = dict(row)
+        if not work.get("retailer_product_id"):
+            work["retailer_product_id"] = pid
+        if detail:
+            if not work.get("retailer_sku_name"):
+                work["retailer_sku_name"] = detail["retailer_sku_name"]
+            _merge_casas_pdp_fields(work, dict(detail=detail, identity_verified=True),
+                                    _casas_zenrows_missing_fields(work))
+        # An invalid optional response must not discard validated values from other sections.
+        errors = []
+        try:
+            seleniumbase_fields.merge_price(work, state, responses, _append_token)
+        except (ValueError, TypeError, AttributeError, KeyError):
+            errors.append("invalid_price")
+        try:
+            extra = seleniumbase_fields.extra_fields(state, responses, pid, sku, work.get("seller_id"), compact_json)
+        except (ValueError, TypeError, AttributeError, KeyError):
+            extra = {}
+            errors.append("invalid_supplementary_data")
+        for key, value in extra.items():
+            if value and not work.get(key):
+                work[key] = value
+        try:
+            review = seleniumbase_fields.reviews(state, responses, pid)
+        except (ValueError, TypeError, AttributeError, KeyError):
+            review = {}
+            errors.append("invalid_reviews")
+        if review:
+            patch = {}
+            _merge_casas_reviews(patch, review, method, True)
+            for key, value in patch.items():
+                if key not in {"fetch_method", "parse_status"} and work.get(key) in ("", None, "[]"):
+                    work[key] = value
+            if patch.get("detailed_review_content") and not _review_count(row.get("detailed_review_content")):
+                work["parse_status"] = _append_token(work.get("parse_status"), patch["parse_status"])
+                if review["partial"]:
+                    work["parse_status"] = _append_token(work["parse_status"], "reviews_partial:seleniumbase")
+                if review["order"] == "DATE":
+                    work["parse_status"] = _append_token(work["parse_status"], "seleniumbase_reviews_date")
+        filled = sorted(k for k in work if k not in {"parse_status", "fetch_method"} and work[k] != row.get(k))
+        if filled:
+            work["fetch_method"] = _append_token(work.get("fetch_method"), method)
+            row.update(work)
+        _record_subcall(trace_rows, row, index, row["product_url"], method, success=bool(filled),
+                        detail="filled=" + ",".join(filled),
+                        error=",".join(errors) or ("" if filled else "no_target_values"))
+    except Exception as exc:
+        _record_subcall(trace_rows, row, index, row.get("product_url", ""), method,
+                        success=False, error=seleniumbase_backup.failure(exc))
 
 
 def _clear_legacy_casas_recommendation_default(row):
@@ -3853,6 +3923,10 @@ def _run_detail_main(root, *, is_worker):
             )
         else:
             _merge_casas_bahia_apis(row)
+        if _is_casas_bahia_tv_row(row):
+            from .casas_bahia import seleniumbase_backup
+            if seleniumbase_backup.enabled():
+                _recover_casas_seleniumbase(row, subcall_trace_rows, index)
         enriched.append(row)
         method = row.get("fetch_method") or (result.method if result else "")
         print(

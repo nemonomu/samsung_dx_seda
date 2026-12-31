@@ -98,13 +98,7 @@ def _fetch_reviews(session, product_id, limit=None, timeout=None, referer_url=No
         data = page_result.get("data") or {}
         review = data["review"]
         if not general:
-            ai_summary = review.get("aiSummary") if isinstance(review.get("aiSummary"), dict) else {}
-            general = {
-                "rating": review.get("rating", ""),
-                "ratingQty": review.get("ratingQty", ""),
-                "recommendationPercentage": review.get("recommendationPercentage", ""),
-                "summary": str(ai_summary.get("aiSummaryText") or "").strip(),
-            }
+            general = _review_general(review)
         elif mode3 and not general.get("summary"):
             ai_summary = review.get("aiSummary") or {}
             general["summary"] = str(ai_summary.get("aiSummaryText") or "").strip()
@@ -114,7 +108,7 @@ def _fetch_reviews(session, product_id, limit=None, timeout=None, referer_url=No
         for item in items:
             text = _review_text(item)
             if mode3:
-                identity = str(item.get("id") or "") or (text, str(item.get("date") or ""), str(item.get("name") or ""))
+                identity = _review_identity(item, text)
                 if identity in seen_items:
                     continue
                 seen_items.add(identity)
@@ -142,6 +136,20 @@ def _fetch_reviews(session, product_id, limit=None, timeout=None, referer_url=No
         "headers": result_headers,
         "zenrows_requested": zenrows_requested,
     }
+
+
+def _review_general(review):
+    ai_summary = review.get("aiSummary") if isinstance(review.get("aiSummary"), dict) else {}
+    return {
+        "rating": review.get("rating", ""),
+        "ratingQty": review.get("ratingQty", ""),
+        "recommendationPercentage": review.get("recommendationPercentage", ""),
+        "summary": str(ai_summary.get("aiSummaryText") or "").strip(),
+    }
+
+
+def _review_identity(item, text):
+    return str(item.get("id") or "") or (text, str(item.get("date") or ""), str(item.get("name") or ""))
 
 
 def _review_text(item):

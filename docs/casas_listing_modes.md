@@ -1,5 +1,32 @@
 # Casas Bahia listing modes
 
+## 2026-12-31 TV 모드 3 SeleniumBase 백업
+
+TV 단독 BAT와 TV·REF·LDY 통합 BAT는 기본 모드 3을 유지하며 `SEDA_CASAS_BAHIA_SELENIUMBASE=1`을 기본값으로 설정한다. 0을 지정하면 기존 경로를 그대로 쓴다. Python 직접 실행은 모드 3, TV와 위 설정이 모두 필요하다. REF·LDY와 모드 1, 1-1, 2, 4에는 적용하지 않는다.
+
+* 목록은 기존 UC API 및 복구 → UC 검색창 → SeleniumBase Chrome → 기존 ZenRows 순서다. MAIN과 BSR 모두 요청한 TV 검색 주소·페이지·정렬을 확인한다. 카테고리 순위는 대체하지 않는다. 문서 HTTP 상태를 볼 수 없을 때는 0으로 남긴다.
+* 상세는 기존 API 처리 뒤 오류·가격 보류·미확인 사양 또는 API 비활성 행에 적용한다. 상품 페이지의 초기 상태와 사이트가 스스로 요청한 응답만 읽는다. 기존 상세 유료 요청, 후속 필드·가격 복구, CSV 및 DB 적재 계약은 유지한다. 따라서 전체 실행의 유료 요청이 없어지는 것은 아니다.
+* URL SKU·최종 URL·상품 ID와 판매자별 제안을 검증한다. 목록 판매자가 있으면 그 판매자의 가격만 사용한다. 상품 사양은 기존 상품 원문 파서, 가격은 모드 3 검증과 BRL 출력, 추천은 동일 상품·추천 모델, 배송·픽업·할인 배지는 같은 SKU와 판매자의 판독기를 사용한다. 배송 조회에는 기존 실행 설정과 동일한 frete URL 처리를 쓴다.
+* 리뷰는 MOST_USEFUL의 첫 페이지부터 연속된 응답을 사용한다. 해당 응답이 없고 화면 초기 리뷰만 있으면 별도로 읽는다. 날짜순은 `seleniumbase_reviews_date`, 요청 개수에 못 미치고 다음 페이지가 남으면 `reviews_partial:seleniumbase`로 표시한다. 두 정렬을 섞지 않는다. 원문에 없는 요약·추천·배송·할인은 추정하지 않는다.
+* 목록은 `seleniumbase_listing`, 상세는 `casas_seleniumbase_pdp`, 가격은 `casas_seleniumbase_price`로 구별한다. 상세 추적 CSV에 실제로 변경된 필드와 실패 사유를 남긴다.
+
+### 실행 환경
+
+Python 3.11과 Chrome 데스크톱이 필요하다. 별도 환경의 Python을 `SEDA_CASAS_BAHIA_SELENIUMBASE_PYTHON`으로 지정할 수 있다. 지정하지 않으면 저장소의 아래 환경을 먼저 쓰고, 로컬 기준 폴더에서는 기존 도구접속비교 실험실 환경도 찾는다. 설치되지 않았거나 잠금 버전과 다르면 기동 실패를 기록하고 기존 백업을 계속한다.
+
+```bat
+py -3.11 -m venv .venv-seleniumbase
+.venv-seleniumbase\Scripts\python.exe -m pip install -r seda\casas_bahia\seleniumbase_runtime\requirements-seleniumbase.txt
+```
+
+실험실 24번 SeleniumBase 4.58.3의 UC + CDP, 화면 표시 Chrome, pt-BR, 광고 차단, 임시 프로필, 격리 포트 확인, 홈 → TV 검색, 기본 3초 대기, 검색 결과 최대 15초 대기와 버전 잠금을 옮겼다. 백업 요청 시작 간격은 프로세스 내 10초이며 최초 요청 뒤 최대 2회 재시도한다. 운영 목록과 상세는 별도 프로세스이므로 프로필이 분리된다. 실험실과 달리 페이지의 허용된 응답을 관측하고 리뷰 영역을 스크롤한다.
+
+### 검증 범위
+
+* 호출자와 소비자는 `search_fallback.py`, `listing_modes.py`, `step08_detail_enrichment.py`에서 연결했다. 공통 가격·리뷰·추천 판독기는 별도 호출 없이 재사용한다. 타 제품군·모드 분기, BAT 기본값, CSV와 DB 변환을 회귀 시험했다. DB 스키마 변경은 없다.
+* 기준 실험 `discovery_20261231_123902_358851/screen/24`의 MAIN 첫 페이지와 상세 27개를 재생했다. 최종 가격·화면 크기 27개, SKU 25개, 연간 소비전력 19개, 출시 연도 17개, 리뷰 본문 22개 상품 52건이다. 두 번째 목록 페이지의 차단 원문은 거절했다. 배송·픽업·유사상품·할인 배지는 저장 원문만으로 확인되지 않아 모의 응답으로 검사했다.
+* 별도 실제 접속에서 홈페이지, TV 목록과 상세 1578748242는 Access Denied였다. 로컬 Chrome 세션과 로컬 모의 JSON 응답 수신을 따로 확인했다. 전체 운영 BAT, 운영 DB 쓰기, 원격 배포와 예약 실행은 미확인이다.
+
 ## 2026-12-01 모드 3 검색창 백업과 가격 최종 복구
 
 - 기존 모드 3의 재시도·SSR 복구가 실패한 페이지만 전용 Chrome의 홈페이지 검색창으로 재시도한다. 실험 `click_tv_menu.py`의 검색 입력·Buscar 클릭과 같은 `ProbeBrowserSession`을 사용하며 최소화된 새 프로필로 실행한다. TV 실험은 MAIN 300·BSR 100의 목록 확보 근거이며 가격 확보 근거는 아니다.
