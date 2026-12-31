@@ -4,6 +4,21 @@ if not "%SEDA_COMBINED_RETAILER_RUN%"=="1" set "SEDA_TELEGRAM_RUN_SCOPE=standalo
 
 cd /d "%~dp0"
 
+if /i "%~1"=="--csv-only" (
+    set "SEDA_TEST_RUN=1"
+    shift /1
+)
+if "%SEDA_TEST_RUN%"=="1" (
+    if exist "%~dp0.venv\Scripts\python.exe" set "PATH=%~dp0.venv\Scripts;%PATH%"
+    set "SEDA_FORCE_DATED_RUN_ROOT=1"
+    set "SEDA_RUN_LOG_FILE=%~dp0seda\casas_bahia\log\%~n0_csv.log"
+    echo [SEDA] CSV only - seda\data\test\casas_bahia - no database or S3
+)
+if not "%~1"=="" (
+    echo [SEDA] Usage: %~nx0 [--csv-only]
+    exit /b 2
+)
+
 set "SEDA_CASAS_BAHIA_LISTING_MODE=3"
 if not defined SEDA_CASAS_BAHIA_SELENIUMBASE set "SEDA_CASAS_BAHIA_SELENIUMBASE=1"
 

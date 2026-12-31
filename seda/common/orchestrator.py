@@ -78,6 +78,9 @@ def steps_for(package_name):
             Step(next_number + 6, "local_cleanup", f"{package_name}.step12_local_cleanup"),
         ]
     )
+    if package_name == "seda.casas_bahia" and os.getenv("SEDA_TEST_RUN") == "1":
+        # Keep local CSV validation. Never schedule upload, DB, receipt or cleanup stages.
+        return steps[:steps.index(step_by_key(steps, "field_audit")) + 1]
     return steps
 
 

@@ -5,6 +5,17 @@ set "SEDA_CASAS_ALL_WATCHDOG=1"
 
 cd /d "%~dp0"
 
+if /i "%~1"=="--csv-only" (
+    set "SEDA_TEST_RUN=1"
+    shift /1
+)
+if "%SEDA_TEST_RUN%"=="1" (
+    if exist "%~dp0.venv\Scripts\python.exe" set "PATH=%~dp0.venv\Scripts;%PATH%"
+    set "SEDA_FORCE_DATED_RUN_ROOT=1"
+    set "SEDA_RUN_LOG_FILE=%~dp0seda\casas_bahia\log\%~n0_csv.log"
+    echo [SEDA] CSV only - seda\data\test\casas_bahia - no database or S3
+)
+
 rem Listing: 1=REST API, 1-1=URL-first REST API, 2=hybrid, 3=UC + API, 4=URL-first UC + API.
 rem Final selected default. Optional first argument 1/1-1/2/3/4 overrides this run only.
 set "SEDA_CASAS_BAHIA_LISTING_MODE=3"

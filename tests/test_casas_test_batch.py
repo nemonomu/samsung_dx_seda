@@ -1,134 +1,136 @@
-"""Offline checks of the actual test BAT and its isolated destinations."""
+"""Run the Casas BATs in CMD. Substitute a dry-run interpreter, never a live crawl."""
+import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
-import tempfile
-import unittest
 from unittest.mock import patch
 
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 CMD = Path(r"C:\Windows\System32\cmd.exe")
+ALL = "run_casas_bahia_tv_ref_ldy_full.bat"
+LINES = ("TV", "REF", "LDY")
 
 
-@unittest.skipUnless(os.name == "nt" and CMD.is_file(), "requires Windows CMD")
-class TestBatch(unittest.TestCase):
-    def test_batch_uses_active_python_ca_without_overriding_custom_ca(self):
-        import certifi
-
-        with tempfile.TemporaryDirectory() as directory:
-            temp = Path(directory)
-            shutil.copyfile(ROOT / "test.bat", temp / "test.bat")
-            (temp / "run_casas_bahia_tv_ref_ldy_full.bat").write_text(
-                '@echo off\nif not "%SSL_CERT_FILE%"=="%EXPECTED_CA%" exit /b 1\nexit /b 0\n',
-                encoding="ascii")
-            for override in ("", str(temp / "custom bundle.pem")):
-                env = {"SystemRoot": r"C:\Windows", "ComSpec": str(CMD),
-                       "PATH": str(Path(sys.executable).parent) + r";C:\Windows\System32",
-                       "EXPECTED_CA": override or certifi.where()}
-                if override:
-                    env["SSL_CERT_FILE"] = override
-                result = subprocess.run([str(CMD), "/d", "/c", "call test.bat"], cwd=temp,
-                                        env=env, capture_output=True, text=True, timeout=30)
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-
-    def test_actual_batch_routes_all_lines_and_forwards_mode(self):
-        with tempfile.TemporaryDirectory() as directory:
-            temp = Path(directory)
-            for name in ("test.bat", "run_casas_bahia_tv_ref_ldy_full.bat"):
-                shutil.copyfile(ROOT / name, temp / name)
-            capture = temp / "calls.txt"
-            stub = temp / "python.bat"
-            stub.write_text(
-                '@echo off\n'
-                '>> "%CAPTURE%" echo %* ^| sb=%SEDA_CASAS_BAHIA_SELENIUMBASE% ^| %SEDA_DB_FINAL_TABLE_TV% ^| %SEDA_DB_FINAL_TABLE_REF% ^| %SEDA_DB_FINAL_TABLE_LDY% ^| %SEDA_TEST_RUN% ^| %SEDA_FORCE_DATED_RUN_ROOT% ^| %SEDA_CASAS_BAHIA_LISTING_MODE%\n'
-                'exit /b 0\n', encoding="ascii",
-            )
-            env = {
-                "SystemRoot": r"C:\Windows", "WINDIR": r"C:\Windows",
-                "ComSpec": str(CMD), "PATHEXT": ".BAT;.CMD;.EXE;.COM",
-                "PATH": str(temp) + r";C:\Windows\System32;C:\Windows\System32\WindowsPowerShell\v1.0",
-                "TEMP": str(temp), "TMP": str(temp), "CAPTURE": str(capture),
-                "SEDA_DB_FINAL_TABLE_TV": "production.tv", "SEDA_RUNS_BASE": "production",
-                "SEDA_RUN_ROOT": "production", "SEDA_FORCE_DATED_RUN_ROOT": "0",
-            }
-            result = subprocess.run([str(CMD), "/d", "/c", "call test.bat 4"], cwd=temp,
-                                    env=env, capture_output=True, text=True, timeout=30)
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            calls = capture.read_text().splitlines()
-            self.assertEqual(len(calls), 3)
-            for line, product in zip(calls, ("TV", "REF", "LDY")):
-                self.assertIn(f"--product-line {product} --all", line)
-                for target in ("tv", "ref", "ldy"):
-                    self.assertIn(f"public.casas_bahia_{target}_retail_com_test", line)
-                self.assertTrue(line.endswith("| 1 | 1 | 4"))
-            capture.unlink()
-            result = subprocess.run([str(CMD), "/d", "/c", "call test.bat"], cwd=temp,
-                                    env=env, capture_output=True, text=True, timeout=30)
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            calls = capture.read_text().splitlines()
-            self.assertEqual(len(calls), 3)
-            self.assertTrue(all(line.endswith("| 1 | 1 | 3") for line in calls))
-            self.assertTrue(all("| sb=1 |" in line for line in calls))
-
-    def test_resume_uses_only_test_run_files(self):
-        with tempfile.TemporaryDirectory() as directory:
-            temp = Path(directory)
-            for name in ("test.bat", "run_casas_bahia_tv_ref_ldy_full.bat"):
-                shutil.copyfile(ROOT / name, temp / name)
-            tv = temp / "seda" / "data" / "test" / "casas_bahia" / "tv" / "20261215"
-            for name in ("output/seda_final_targets.csv", "output/final_output_enriched.csv", "detail/trace/subcall_trace.csv"):
-                path = tv / name
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text("fixture", encoding="ascii")
-            (temp / "python.bat").write_text(
-                '@echo off\n>> "%CAPTURE%" echo %* ^| %SEDA_DETAIL_TARGET_CSV%\nexit /b 0\n', encoding="ascii")
-            capture = temp / "calls.txt"
-            env = {"SystemRoot": r"C:\Windows", "WINDIR": r"C:\Windows", "ComSpec": str(CMD),
-                   "PATHEXT": ".BAT;.CMD;.EXE;.COM", "TEMP": str(temp), "TMP": str(temp),
-                   "CAPTURE": str(capture),
-                   "PATH": str(temp) + r";C:\Windows\System32;C:\Windows\System32\WindowsPowerShell\v1.0"}
-            result = subprocess.run([str(CMD), "/d", "/c", "call test.bat 4 --resume-tv-detail 20261215 10"],
-                                    cwd=temp, env=env, capture_output=True, text=True, timeout=30)
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            calls = capture.read_text().splitlines()
-            self.assertEqual(len(calls), 3)
-            self.assertIn("--product-line TV --from-step detail_enrichment --skip-local-cleanup", calls[0])
-            self.assertIn(str(tv / "output" / "seda_final_targets.csv"), calls[0])
-            self.assertIn("--product-line REF --all", calls[1])
-            self.assertIn("--product-line LDY --all", calls[2])
+def isolated_env(temp):
+    return {
+        "SystemRoot": r"C:\Windows", "WINDIR": r"C:\Windows", "ComSpec": str(CMD),
+        "PATHEXT": ".BAT;.CMD;.EXE;.COM", "TEMP": str(temp), "TMP": str(temp),
+        "PATH": str(temp) + r";C:\Windows\System32;C:\Windows\System32\WindowsPowerShell\v1.0",
+        "SEDA_ENV_PATH": str(temp / "no.env"), "PYTHONPATH": str(ROOT),
+        "PYTHONUTF8": "1", "SEDA_DB_FINAL_TABLE_TV": "production.table",
+        "SEDA_RUN_ROOT": "production", "SEDA_FORCE_DATED_RUN_ROOT": "0",
+        "SEDA_CASAS_BAHIA_LAST_KNOWN_DB_FALLBACK": "1", "SEDA_S3_DEST": "s3://example",
+        "SEDA_RUN_LOG_FILE": str(temp / "run.log"), "SEDA_RUN_DATE": "20261215",
+    }
 
 
-class TestS3(unittest.TestCase):
-    def test_test_run_separates_s3_by_line_and_day(self):
-        from seda import step11_s3_sync
-        with tempfile.TemporaryDirectory() as directory, \
-             patch.dict(os.environ, {"SEDA_S3_DEST": "s3://bucket/prefix/", "SEDA_TEST_RUN": "1",
-                                     "SEDA_PRODUCT_LINE": "REF", "SEDA_RUN_DATE": "20261215"}, clear=True), \
-             patch.object(step11_s3_sync.subprocess, "call", return_value=0) as call:
-            step11_s3_sync._main(Path(directory))
-            self.assertEqual(call.call_args.args[0][4], "s3://bucket/prefix/test/casas_bahia/ref/20261215")
+@pytest.fixture
+def launcher(tmp_path):
+    if not CMD.is_file():
+        pytest.skip("requires Windows CMD")
+    # Only the BAT is copied. Every Python invocation is restricted to --dry-run.
+    (tmp_path / "python.bat").write_text(
+        '@echo off\n'
+        '>> calls.txt echo %* ^| %SEDA_TEST_RUN% ^| %SEDA_CASAS_BAHIA_LISTING_MODE% ^| %SEDA_CASAS_BAHIA_SELENIUMBASE% ^| %SEDA_DETAIL_TARGET_CSV%\n'
+        'if not "%~2"=="seda.casas_bahia.casas_bahia_orchestrator" exit /b 88\n'
+        f'"{sys.executable}" %* --dry-run\nexit /b %errorlevel%\n', encoding="utf-8")
 
-    def test_test_mode_ignores_production_overrides(self):
-        with tempfile.TemporaryDirectory() as directory:
-            env = {"SystemRoot": os.environ.get("SystemRoot", r"C:\Windows"),
-                   "SEDA_ENV_PATH": str(Path(directory) / "missing.env"), "SEDA_TEST_RUN": "1",
-                   "SEDA_PRODUCT_LINE": "TV", "SEDA_DB_FINAL_TABLE_TV": "production.table",
-                   "SEDA_FINAL_OUTPUT_CSV": "production.csv", "SEDA_DB_LOAD_CSV": "production.csv",
-                   "SEDA_DETAIL_OUTPUT_CSV": "production.csv"}
-            code = ("from seda.step00_config import *; "
-                    "assert output_table() == 'public.casas_bahia_tv_retail_com_test'; "
-                    "assert DEFAULT_RUNS_BASE == PACKAGE_DIR / 'data' / 'test'; "
-                    "assert all(k not in os.environ for k in "
-                    "['SEDA_FINAL_OUTPUT_CSV','SEDA_DB_LOAD_CSV','SEDA_DETAIL_OUTPUT_CSV']); "
-                    "os.environ['SEDA_PRODUCT_LINE'] = 'UNKNOWN'; "
-                    "\ntry: output_table()\nexcept ValueError: pass\nelse: raise AssertionError('fallback')")
-            result = subprocess.run([sys.executable, "-c", code], cwd=ROOT, env=env,
-                                    capture_output=True, text=True, timeout=10)
-            self.assertEqual(result.returncode, 0, result.stderr)
+    def run(name, args=""):
+        shutil.copyfile(ROOT / name, tmp_path / name)
+        result = subprocess.run([str(CMD), "/d", "/c", f"call {name} {args}"], cwd=tmp_path,
+                                env=isolated_env(tmp_path), capture_output=True, text=True,
+                                encoding="utf-8", errors="replace", timeout=60)
+        assert result.returncode == 0, result.stdout + result.stderr
+        return (tmp_path / "calls.txt").read_text().splitlines(), result.stdout
+    return run
 
 
-if __name__ == "__main__":
-    unittest.main()
+@pytest.mark.parametrize("line", [*LINES, "ALL"])
+@pytest.mark.parametrize("csv_only", [True, False])
+def test_standalone_and_combined_storage(launcher, line, csv_only):
+    name = ALL if line == "ALL" else f"run_casas_bahia_{line.lower()}_full.bat"
+    calls, log = launcher(name, "--csv-only" if csv_only else "")
+    expected = LINES if line == "ALL" else [line]
+    assert len(calls) == len(expected)
+    for call, product in zip(calls, expected):
+        assert f"--product-line {product} --all" in call
+        assert ("| 1 | 3 | 1 |" if csv_only else "|  | 3 | 1 |") in call
+    assert log.count("step15_final_output") == log.count("step16_field_audit") == len(expected)
+    for step in ("step11_s3_sync", "step13_db_prepare", "step14_db_load", "step10_status_check", "step12_local_cleanup"):
+        assert log.count(step) == (0 if csv_only else len(expected)), (step, log)
+
+
+def test_csv_resume_stays_in_test_folder(launcher, tmp_path):
+    tv = tmp_path / "seda/data/test/casas_bahia/tv/20261215"
+    for relative in ("output/seda_final_targets.csv", "output/final_output_enriched.csv", "detail/trace/subcall_trace.csv"):
+        path = tv / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("fixture", encoding="ascii")
+    calls, log = launcher(ALL, "--csv-only 4 --resume-tv-detail 20261215 10")
+    assert len(calls) == 3 and all("| 1 | 4 | 1 |" in call for call in calls)
+    assert "--product-line TV --from-step detail_enrichment" in calls[0]
+    assert str(tv / "output/seda_final_targets.csv") in calls[0]
+    assert "--product-line REF --all" in calls[1] and "--product-line LDY --all" in calls[2]
+    assert "db_load" not in log and log.count("step15_final_output") == 3
+
+
+def test_csv_only_blocks_direct_s3_sync(tmp_path):
+    from seda import step11_s3_sync
+    with patch.dict(os.environ, {"SEDA_S3_DEST": "s3://example", "SEDA_TEST_RUN": "1"}), \
+         patch.object(step11_s3_sync.subprocess, "call") as call:
+        step11_s3_sync._main(tmp_path)
+        call.assert_not_called()
+    assert not json.loads((tmp_path / "s3/manifest_s3_sync.json").read_text())["synced"]
+
+
+@pytest.mark.parametrize("line", LINES)
+def test_csv_only_writes_the_normal_product_columns(tmp_path, monkeypatch, line):
+    from seda import step00_config as config, step15_final_output as final, step16_field_audit as audit
+    for key, value in dict(TEST_RUN="1", PRODUCT_LINE=line, ACTIVE_RETAILER="casas_bahia",
+                           CASAS_BAHIA_LISTING_MODE="3", CASAS_BAHIA_SELENIUMBASE="1",
+                           CASAS_BAHIA_LAST_KNOWN_DB_FALLBACK="0", TRANSLATE_OUTPUT="0",
+                           TARGET_SIZE="300", BSR_TARGET_SIZE="100").items():
+        monkeypatch.setenv("SEDA_" + key, value)
+    for key in ("DX_COLUMN_EVIDENCE_DIR", "SEDA_FINAL_SOURCE_CSV", "SEDA_FINAL_OUTPUT_CSV",
+                "SEDA_FINAL_MANIFEST_JSON", "SEDA_DETAIL_TARGET_CSV"):
+        monkeypatch.delenv(key, raising=False)
+    root = tmp_path / "test" / "casas_bahia" / line.lower() / "20261215"
+    rows = [dict(retailer="Casas Bahia", product_line=line, item=str(i),
+                 product_url=f"https://www.casasbahia.com.br/product/p/{i}",
+                 main_rank=i if i <= 300 else "", bsr_rank=i-205 if i > 205 else "")
+            for i in range(1, 306)]
+    for name in ("seda_final_targets.csv", "final_output_enriched.csv"):
+        config.write_csv(root / "output" / name, rows)
+    final._main(root)
+    audit._main(root)
+    output = config.read_csv(root / "output/final_output.csv")
+    assert list(output[0]) == final.final_output_columns(line)
+    assert len(output) == 305 and {r["product"] for r in output} == {line}
+    assert [int(r["main_rank"]) for r in output if r["main_rank"]] == list(range(1, 301))
+    assert [int(r["bsr_rank"]) for r in output if r["bsr_rank"]] == list(range(1, 101))
+    assert not (root / "db").exists() and not (root / "s3").exists()
+
+
+@pytest.mark.parametrize("custom_cert", ["", "custom.pem"])
+def test_csv_only_ignores_operational_overrides(tmp_path, custom_cert):
+    env = dict(isolated_env(tmp_path), SEDA_TEST_RUN="1", SSL_CERT_FILE=custom_cert,
+               SEDA_FINAL_OUTPUT_CSV="production.csv", SEDA_DB_LOAD_CSV="production.csv",
+               SEDA_DETAIL_OUTPUT_CSV="production.csv", SEDA_REVIEW20_SOURCE_CSV="production.csv")
+    result = subprocess.run([sys.executable, "-c", """
+import certifi
+from seda.step00_config import *
+assert os.environ['SSL_CERT_FILE'] == (sys.argv[1] or certifi.where())
+assert DEFAULT_RUNS_BASE == PACKAGE_DIR / 'data' / 'test'
+assert os.environ['SEDA_CASAS_BAHIA_LAST_KNOWN_DB_FALLBACK'] == '0'
+assert all(k not in os.environ for k in ('SEDA_RUN_ROOT', 'SEDA_FINAL_OUTPUT_CSV', 'SEDA_DB_LOAD_CSV',
+                                         'SEDA_REVIEW20_SOURCE_CSV', 'SEDA_DETAIL_OUTPUT_CSV'))
+for function in (output_table, db_connect):
+    try: function()
+    except RuntimeError as exc: assert 'CSV-only' in str(exc)
+    else: raise AssertionError('unexpected database access')
+""", custom_cert], cwd=ROOT, env=env, capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stderr

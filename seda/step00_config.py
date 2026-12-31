@@ -11,7 +11,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = PACKAGE_DIR.parent
-DEFAULT_RUNS_BASE = PACKAGE_DIR / "data" / "test" if os.getenv("SEDA_TEST_RUN") == "1" else PACKAGE_DIR / "data"
+DEFAULT_RUNS_BASE = PACKAGE_DIR / "data"
 DEFAULT_PRODUCT_LINE = "TV"
 DEFAULT_COUNTRY = "SEDA"
 DEFAULT_POSTAL_CODE = "01010-010"
@@ -102,9 +102,25 @@ def load_env(path=None):
 load_env()
 
 if os.getenv("SEDA_TEST_RUN") == "1":
-    for name in ("SEDA_FINAL_OUTPUT_CSV", "SEDA_FINAL_SOURCE_CSV", "SEDA_FINAL_MANIFEST_JSON", "SEDA_DB_LOAD_CSV"):
+    DEFAULT_RUNS_BASE = PACKAGE_DIR / "data" / "test"
+    os.environ.update(
+        SEDA_FORCE_DATED_RUN_ROOT="1",
+        SEDA_CASAS_BAHIA_LAST_KNOWN_DB_FALLBACK="0",
+        SEDA_TELEGRAM_RUN_SCOPE="",
+        SEDA_CASAS_ALL_WATCHDOG="0",
+        DX_DDAY_RECEIPTS_DIR=str(DEFAULT_RUNS_BASE / "receipts"),
+        DX_COLUMN_EVIDENCE_DIR=str(DEFAULT_RUNS_BASE / "column_evidence"),
+    )
+    if not os.getenv("SSL_CERT_FILE"):
+        try:
+            import certifi
+            os.environ["SSL_CERT_FILE"] = certifi.where()
+        except ImportError:
+            print("[SEDA] certifi unavailable, using system certificate defaults")
+    for name in ("SEDA_FINAL_OUTPUT_CSV", "SEDA_FINAL_SOURCE_CSV", "SEDA_FINAL_MANIFEST_JSON",
+                 "SEDA_REVIEW20_SOURCE_CSV", "SEDA_DB_LOAD_CSV"):
         os.environ.pop(name, None)
-    for name in ("SEDA_DETAIL_TARGET_CSV", "SEDA_DETAIL_OUTPUT_CSV"):
+    for name in ("SEDA_RUN_ROOT", "SEDA_DETAIL_TARGET_CSV", "SEDA_DETAIL_OUTPUT_CSV"):
         value = os.environ.get(name)
         if value and not Path(value).resolve().is_relative_to(DEFAULT_RUNS_BASE.resolve()):
             os.environ.pop(name, None)
@@ -213,9 +229,7 @@ def run_root(run_date_value=None):
 def output_table():
     line = product_line()
     if os.getenv("SEDA_TEST_RUN") == "1":
-        if line not in {"TV", "REF", "LDY"}:
-            raise ValueError("Unsupported product line for test run")
-        return f"public.casas_bahia_{line.lower()}_retail_com_test"
+        raise RuntimeError("CSV-only run has no database table")
     specific = (
         os.getenv(f"SEDA_DB_FINAL_TABLE_{line}")
         or os.getenv(f"SEDA_OUTPUT_TABLE_{line}")
@@ -463,6 +477,8 @@ def db_config():
 
 
 def db_connect():
+    if os.getenv("SEDA_TEST_RUN") == "1":
+        raise RuntimeError("CSV-only run cannot connect to the database")
     config = db_config()
     if not config:
         raise RuntimeError("DB_CONFIG is not set")

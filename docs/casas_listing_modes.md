@@ -1,5 +1,20 @@
 # Casas Bahia listing modes
 
+## 운영 수집과 CSV 테스트
+
+품목별 BAT와 전체 BAT는 별도로 유지한다. 더블클릭하거나 인자 없이 실행하면 기본 모드 3으로 기존 운영 절차를 진행한다. 운영 실행은 설정된 S3 동기화, DB 준비·적재, 상태 확인과 정리 단계까지 포함한다.
+
+| 실행 대상 | 운영 실행 | CSV 전용 테스트 |
+| --- | --- | --- |
+| TV | `run_casas_bahia_tv_full.bat` | `run_casas_bahia_tv_full.bat --csv-only` |
+| 냉장고 | `run_casas_bahia_ref_full.bat` | `run_casas_bahia_ref_full.bat --csv-only` |
+| 세탁기 | `run_casas_bahia_ldy_full.bat` | `run_casas_bahia_ldy_full.bat --csv-only` |
+| 전체 | `run_casas_bahia_tv_ref_ldy_full.bat` | `run_casas_bahia_tv_ref_ldy_full.bat --csv-only` |
+
+CSV 테스트는 기존 수집기와 백업을 사용하므로 실제 사이트 요청과 유료 백업 비용이 발생할 수 있다. DB 과거값 보완과 DB 연결, S3 전송, 운영 알림 및 정리 단계는 생략한다. 최종 파일은 `seda\data\test\casas_bahia\<tv 또는 ref 또는 ldy>\YYYYMMDD\output\final_output.csv`에 저장한다. 같은 날 같은 품목을 다시 테스트하면 같은 테스트 경로를 사용한다.
+
+전체 BAT에서 다른 모드를 지정하거나 TV 상세를 재개할 때도 테스트 옵션을 맨 앞에 둔다. 예를 들어 `run_casas_bahia_tv_ref_ldy_full.bat --csv-only 4 --resume-tv-detail 20261215 10`은 해당 날짜의 테스트 자료만 사용한다. 기존 [가격 복구 BAT](casas_price_recovery.md)는 별도로 유지하며 자체 `--csv-only` 옵션을 사용한다.
+
 ## 2026-12-31 TV·REF·LDY 모드 3 연속 실패 전환과 순위 검사
 
 TV·REF·LDY 단독 BAT와 통합 BAT에서 모드 3과 SeleniumBase를 함께 켠 경우에 적용한다. 기존 백업 순서와 상품별 재시도는 유지한다.
