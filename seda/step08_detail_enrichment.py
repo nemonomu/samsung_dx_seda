@@ -1039,7 +1039,7 @@ def _merge_casas_bahia_apis(row, *, trace_rows=None, row_index=0, price_cache=No
                     row.get("parse_status", ""), f"casas_detail_price_api_error:{type(exc).__name__}"
                 )
             # Price recovery may have just verified the listing's missing seller.
-            if _is_casas_bahia_tv_row(row):
+            if _is_casas_bahia_tv_row(row) or tv_coverage.enabled():
                 seller_id = row.get("seller_id", "")
 
         if (
@@ -3939,7 +3939,7 @@ def _run_detail_main(root, *, is_worker):
             )
         else:
             _merge_casas_bahia_apis(row)
-        if _is_casas_bahia_tv_row(row):
+        if row.get("retailer") == "Casas Bahia":
             from .casas_bahia import seleniumbase_backup
             if seleniumbase_backup.enabled():
                 _recover_casas_seleniumbase(row, subcall_trace_rows, index)

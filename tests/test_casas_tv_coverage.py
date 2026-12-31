@@ -1,4 +1,4 @@
-"""Offline TV/BAT mode-3 ranks and failover, including actual page/CSV control flow."""
+"""Offline Casas mode-3 ranks and failover, including actual page/CSV control flow."""
 import asyncio
 import json
 import os
@@ -13,7 +13,7 @@ from seda.step00_config import read_csv
 from seda.casas_bahia import browser_api, detail_api, listing_modes, listing_worker, search_fallback
 from seda.casas_bahia import freight_cdp_backfill as freight, seleniumbase_backup as sb, tv_coverage as tv
 from seda.magalu import zenrows_client
-from test_casas_bahia_listing_hybrid import _listing_html, TV_URL
+from test_casas_bahia_listing_hybrid import _listing_html
 from test_casas_mode3_price_recovery import row, offer, reply
 from test_casas_seleniumbase import page
 
@@ -53,17 +53,22 @@ def fixture_listing(monkeypatch, fail=()):
         ids = [start + i for i in range(width)]
         if run_id == "main" and n == 20:
             ids[-5:] = range(5)
-        return [dict(retailer="Casas Bahia", product_url=f"https://www.casasbahia.com.br/tv/p/{55000000+i}")
+        slug = sb.casas_bahia_listing_slugs()[0]
+        return [dict(retailer="Casas Bahia", product_url=f"https://www.casasbahia.com.br/{slug}/p/{55000000+i}")
                 for i in ids]
     monkeypatch.setattr(listing, "fetch_url", fetch)
     monkeypatch.setattr(listing, "parse_listing", parse)
     return calls
 
 
-def test_extend_295_and_90_recover_middle_before_ranking(monkeypatch, tmp_path):
+@pytest.mark.parametrize("line", ["TV", "REF", "LDY"])
+def test_extend_295_and_90_recover_middle_before_ranking(monkeypatch, tmp_path, line):
+    monkeypatch.setenv("SEDA_PRODUCT_LINE", line)
     calls = fixture_listing(monkeypatch, fail={2})
     listing._main_once()
     assert calls == [1, 2, 2, *range(3, 22)]
+    manifest = json.loads((tmp_path / "main/manifest.json").read_text())
+    assert manifest["publication_policy"] == "contiguous_" + line.lower()
     step02_main_targets.main()
     monkeypatch.setenv("SEDA_RUN_ID", "bsr")
     calls.clear()
@@ -116,7 +121,9 @@ def test_independent_bsr_still_runs(monkeypatch):
 
 
 @pytest.mark.parametrize("field,wrong", [("main_rank", ""), ("main_rank", "1"), ("bsr_rank", "101")])
-def test_save_and_db_reject_gaps_before_write(monkeypatch, tmp_path, field, wrong):
+@pytest.mark.parametrize("line", ["TV", "REF", "LDY"])
+def test_save_and_db_reject_gaps_before_write(monkeypatch, tmp_path, field, wrong, line):
+    monkeypatch.setenv("SEDA_PRODUCT_LINE", line)
     rows = [dict(product_url=f"https://www.casasbahia.com.br/tv/p/{i}", main_rank=str(i),
                  bsr_rank=str(i) if i <= 100 else "") for i in range(1, 301)]
     rows[1][field] = wrong
@@ -138,12 +145,14 @@ def test_save_and_db_reject_gaps_before_write(monkeypatch, tmp_path, field, wron
     step14_db_load.db_connect.assert_not_called()
 
 
-def test_seller_discovered_before_shipping(monkeypatch):
+@pytest.mark.parametrize("line", ["TV", "REF", "LDY"])
+def test_seller_discovered_before_shipping(monkeypatch, line):
+    monkeypatch.setenv("SEDA_PRODUCT_LINE", line)
     for stage in ("PRODUCT_SOURCE", "REVIEW", "RECS", "FREIGHT", "PICKUP"):
         monkeypatch.setenv("SEDA_CASAS_BAHIA_" + stage + "_API", "1" if stage in ("FREIGHT", "PICKUP") else "0")
     for name in ("fetch_freight", "fetch_pickup"):
         monkeypatch.setattr(detail_api, name, Mock(return_value={"success": True}))
-    source = row("")
+    source = row("", product_line=line)
     fetch = Mock(side_effect=[reply(offer("24506", 2399)), reply(offer("24506", 2399))])
     detail._merge_casas_bahia_apis(source, price_fetcher=fetch, price_cache={})
     assert source["seller_id"] == "24506"
@@ -168,34 +177,51 @@ def test_only_shipping_missing(monkeypatch, missing):
     sb._open.assert_called_once()
 
 
-def test_five_different_pages_then_skip_failed_routes(monkeypatch):
+@pytest.mark.parametrize("line,title", [
+    ("TV", "Smart TV Samsung"), ("REF", "Geladeira Consul 377L"), ("LDY", "Lavadora Midea 13kg"),
+])
+def test_five_different_pages_then_skip_failed_routes(monkeypatch, line, title):
+    from seda.parsers import extract_next_data
+    from seda.step00_config import RETAILERS, retailer_listing_url
+    monkeypatch.setenv("SEDA_PRODUCT_LINE", line)
+    main = retailer_listing_url(RETAILERS["casas_bahia"], "main")
+    bsr = retailer_listing_url(RETAILERS["casas_bahia"], "bsr")
     primary = Mock(return_value={"success": False})
     search = Mock(side_effect=RuntimeError())
     monkeypatch.setattr(browser_api, "fetch_listing", primary)
     monkeypatch.setattr(search_fallback.SearchSession, "listing", search)
     def opened(url, **kw):
         n = int(url.split("=")[-1])
-        return dict(final=url, raw=_listing_html(n, 100+n, 200+n), responses=[])
+        data = extract_next_data(_listing_html(n, 100+n, 200+n))
+        search = data["props"]["pageProps"]["initialState"]["search"]
+        search["query"]["strbusca"] = search["searchTerm"] = search_fallback.search_term()
+        search["results"]["products"][0].update(title=title, name=title)
+        raw = '<script id="__NEXT_DATA__" type="application/json">' + json.dumps(data) + "</script>"
+        return dict(final=url, raw=raw, responses=[])
     monkeypatch.setattr(sb, "_open", Mock(side_effect=opened))
     for n in (1, 1, 2, 3, 4, 5, 6):
-        assert listing_modes.fetch_listing(TV_URL.replace("page=1", f"page={n}"))["method"] == "seleniumbase_listing"
+        assert listing_modes.fetch_listing(f"{main}?page={n}")["method"] == "seleniumbase_listing"
     assert primary.call_count == search.call_count == 6 and sb._open.call_count == 7
-    assert not tv.listing_failures.blocked(tv.listing_route(TV_URL + "&ordenacao=maisvendidos", "uc_api")[0])
+    assert not tv.listing_failures.blocked(tv.listing_route(bsr, "uc_api")[0])
     zenrows_client.request_url.assert_not_called()
 
 
-def test_five_failed_products_not_five_browser_attempts(monkeypatch):
+@pytest.mark.parametrize("line", ["TV", "REF", "LDY"])
+def test_five_failed_products_not_five_browser_attempts(monkeypatch, line):
+    monkeypatch.setenv("SEDA_PRODUCT_LINE", line)
     def denied(url, **kw):
         return dict(raw="<title>Access Denied</title>", final=url, responses=[])
     monkeypatch.setattr(sb, "_open", Mock(side_effect=denied))
     for i in range(1, 7):
         with pytest.raises(ValueError) as err:
-            sb.product(row(product_url=f"https://www.casasbahia.com.br/tv/p/{i}"))
+            sb.product(row(product_line=line, product_url=f"https://www.casasbahia.com.br/{line.lower()}/p/{i}"))
         assert str(err.value) == ("seleniumbase_circuit_open" if i == 6 else "access_denied")
     assert sb._open.call_count == 15
 
 
-def test_shipping_resets_then_hands_off_five_and_remaining(monkeypatch, tmp_path):
+@pytest.mark.parametrize("line", ["TV", "REF", "LDY"])
+def test_shipping_resets_then_hands_off_five_and_remaining(monkeypatch, tmp_path, line):
+    monkeypatch.setenv("SEDA_PRODUCT_LINE", line)
     import playwright.async_api
     browser = AsyncMock()
     browser.contexts = [AsyncMock()]
@@ -204,7 +230,7 @@ def test_shipping_resets_then_hands_off_five_and_remaining(monkeypatch, tmp_path
     monkeypatch.setattr(playwright.async_api, "async_playwright", lambda: manager)
     monkeypatch.setattr(freight, "ensure_playwright_temp_dir", Mock())
     monkeypatch.setattr(freight, "ensure_chrome_cdp", Mock(return_value={}))
-    rows = [row(product_url=f"https://www.casasbahia.com.br/tv/p/{i+1}") for i in range(300)]
+    rows = [row(product_line=line, product_url=f"https://www.casasbahia.com.br/{line.lower()}/p/{i+1}") for i in range(300)]
     monkeypatch.setattr(freight, "_read_csv", lambda _: (rows, []))
     monkeypatch.setattr(freight, "_write_csv", Mock())
     received = []
@@ -267,9 +293,11 @@ def test_freight_timeout_is_a_failure_even_with_http_200(monkeypatch):
     assert "freight_cdp_failed:calculation_error" in rows[0]["parse_status"]
 
 
-def test_price_failures_go_to_original_search_backup(monkeypatch):
+@pytest.mark.parametrize("line", ["TV", "REF", "LDY"])
+def test_price_failures_go_to_original_search_backup(monkeypatch, line):
+    monkeypatch.setenv("SEDA_PRODUCT_LINE", line)
     from seda.casas_bahia import mode3_price_recovery as price, price_backups
-    rows = [row(product_url=f"https://www.casasbahia.com.br/tv/p/{55071153+i}") for i in range(9)]
+    rows = [row(product_line=line, product_url=f"https://www.casasbahia.com.br/{line.lower()}/p/{55071153+i}") for i in range(9)]
     primary = Mock(return_value=reply())
     search = Mock(side_effect=lambda products, **kw: reply(offer(
         skuId=products[0]["sku"], availability={"IdSku": products[0]["sku"], "IdLojista": "22161"})))

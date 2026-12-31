@@ -221,6 +221,24 @@ class PreparationTests(unittest.TestCase):
                 self.assertEqual([preparation.HOME_URL, URL], driver.visits)
                 self.assertTrue(result["success"])
 
+    def test_appliance_main_search_entry_matches_current_line(self):
+        for line, slug, term in (("REF", "geladeira", "geladeira"), ("LDY", "maquina-de-lavar", "maquina de lavar")):
+            url = URL.replace("/tv/", "/" + slug + "/")
+            driver = FakeDriver([{"body": HOME}, {"body": root_document()}])
+            driver.title = "Home"
+            driver.current_url = preparation.HOME_URL
+            field, button = Mock(), Mock()
+            field.get_attribute.return_value = term
+            driver.find_elements = Mock(side_effect=[[field], [button]])
+            button.click.side_effect = lambda: driver.get(url.split("?")[0])
+            with patch.dict(os.environ, {"SEDA_PRODUCT_LINE": line, "SEDA_CASAS_BAHIA_LISTING_MODE": "3",
+                                         "SEDA_CASAS_BAHIA_SELENIUMBASE": "1"}):
+                result = preparation.prepare(SimpleNamespace(start=Mock(), driver=driver), url, restart_browser=Mock())
+            self.assertTrue(result["success"])
+            field.send_keys.assert_called_once_with(term)
+            button.click.assert_called_once()
+            self.assertEqual(driver.visits, [preparation.HOME_URL, url.split("?")[0]])
+
     def test_search_entry_not_used_for_other_pages_sorts_or_product_lines(self):
         for url in (URL.replace("page=1", "page=2"), URL + "&ordenacao=maisvendidos",
                     URL.replace("/tv/", "/geladeira/")):

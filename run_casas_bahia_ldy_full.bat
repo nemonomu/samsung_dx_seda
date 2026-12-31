@@ -5,6 +5,7 @@ if not "%SEDA_COMBINED_RETAILER_RUN%"=="1" set "SEDA_TELEGRAM_RUN_SCOPE=standalo
 cd /d "%~dp0"
 
 set "SEDA_CASAS_BAHIA_LISTING_MODE=3"
+if not defined SEDA_CASAS_BAHIA_SELENIUMBASE set "SEDA_CASAS_BAHIA_SELENIUMBASE=1"
 
 if not exist "%~dp0seda\casas_bahia\log" mkdir "%~dp0seda\casas_bahia\log"
 for /f %%i in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd_HHmmss"') do set "SEDA_RUN_TIMESTAMP=%%i"

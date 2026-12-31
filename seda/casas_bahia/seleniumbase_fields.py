@@ -4,7 +4,8 @@ from urllib.parse import urlsplit
 
 from bs4 import BeautifulSoup
 
-from seda.parsers import extract_next_data, sku_from_url, is_casas_bahia_tv_product_title
+from seda.parsers import extract_next_data, sku_from_url, is_casas_bahia_product_title_for_line
+from seda.step00_config import product_line
 from . import browser_listing_url_first, detail_api, destaque_api, price_api, review_api
 from .detail_price_recovery import _identity, _positive_id, is_blank
 from .mode3_price_recovery import _apply_quote, _origin
@@ -39,14 +40,19 @@ def decode(row, page):
     pid = _positive_id(product.get("id"))
     if not pid or (row.get("retailer_product_id") and _positive_id(row["retailer_product_id"]) != pid):
         raise ValueError("seleniumbase_product_mismatch")
-    if not source.get("sku") or not is_casas_bahia_tv_product_title(product.get("name") or product.get("rawName") or ""):
-        raise ValueError("seleniumbase_unverified_tv")
+    line = product_line()
+    if (str(row.get("product_line") or line).strip().upper() != line or not source.get("sku")
+            or not is_casas_bahia_product_title_for_line(product.get("name") or product.get("rawName") or "", line)):
+        raise ValueError(f"seleniumbase_unverified_{line.lower()}")
     detail = {}
     for candidate in [*responses.get(("product", sku), []), source]:
         if (not detail_api._product_source_payload_error(candidate, sku)
                 and _positive_id(candidate["product"]["id"]) == pid):
             detail = detail_api._product_source_detail(candidate)
-            if is_casas_bahia_tv_product_title(detail.get("retailer_sku_name")):
+            if is_casas_bahia_product_title_for_line(detail.get("retailer_sku_name"), line):
+                if line in {"REF", "LDY"}:
+                    from .pdp_field_recovery import _validated_sku
+                    detail["sku"] = _validated_sku(detail, line)
                 break
             detail = {}
     return state, responses, detail, pid, sku

@@ -64,9 +64,20 @@ def _check_error_page(driver):
         raise browser_listing.EvidenceError(error)
 
 
+def search_term():
+    from seda.step00_config import casas_bahia_search_term
+    term = casas_bahia_search_term()
+    return 'TV' if term == 'tv' else term
+
+
+def is_main_search(requested):
+    from seda.step00_config import casas_bahia_listing_slugs
+    slug = unquote(requested[0]).strip('/').removesuffix('/b')
+    return slug in casas_bahia_listing_slugs() and requested[1:] == ('1', '')
+
+
 def submit_search(driver, before_click=None):
     from selenium.webdriver.common.by import By
-    from seda.step00_config import casas_bahia_search_term
 
     def visible(selector):
         _check_error_page(driver)
@@ -74,9 +85,7 @@ def submit_search(driver, before_click=None):
                      if node.is_displayed() and node.is_enabled()
                      and node.value_of_css_property('pointer-events') != 'none'), None)
 
-    term = casas_bahia_search_term()
-    if term == 'tv':
-        term = 'TV'
+    term = search_term()
     for _ in range(3):
         field = _wait(lambda: visible(SEARCH_INPUT), bool, 15)
         field.clear()
@@ -129,8 +138,6 @@ class SearchSession:
     def prepare(self):
         if self.ready:
             return
-        from seda.step00_config import casas_bahia_listing_slugs
-
         self.status_code = 0
         self.browser.start()
         driver = self.browser.driver
@@ -144,8 +151,7 @@ class SearchSession:
         def matching_page():
             _check_error_page(driver)
             requested = browser_listing._request_identity(driver.current_url)
-            slug = unquote(requested[0]).strip('/').removesuffix('/b')
-            if slug not in casas_bahia_listing_slugs() or requested[1:] != ('1', ''):
+            if not is_main_search(requested):
                 return False
             document._validate_document(driver.page_source, requested)
             return driver.execute_script('return document.readyState') == 'complete'

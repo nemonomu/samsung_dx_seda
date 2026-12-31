@@ -8,6 +8,7 @@ import pytest
 
 from seda import step08_detail_enrichment as detail
 from seda.casas_bahia import browser_api, listing_modes, search_fallback, seleniumbase_backup as sb
+from seda.casas_bahia.seleniumbase_backup import SeleniumBaseSession
 from seda.casas_bahia.seleniumbase_runtime import seleniumbase_worker as worker
 from seda.magalu import zenrows_client
 from seda.step14_db_load import _db_value
@@ -31,7 +32,7 @@ def mode(monkeypatch):
 
 
 def test_bat_runtime_and_isolation(monkeypatch):
-    for name in ("tv", "tv_ref_ldy"):
+    for name in ("tv", "ref", "ldy", "tv_ref_ldy"):
         bat = (Path(__file__).parents[1] / f"run_casas_bahia_{name}_full.bat").read_bytes()
         assert b"SEDA_CASAS_BAHIA_LISTING_MODE=3" in bat
         assert b"SEDA_CASAS_BAHIA_SELENIUMBASE=1" in bat
@@ -47,7 +48,9 @@ def test_bat_runtime_and_isolation(monkeypatch):
             assert not sb.enabled()
     for line in ("REF", "LDY"):
         monkeypatch.setenv("SEDA_PRODUCT_LINE", line)
-        assert not sb.enabled()
+        assert sb.enabled()
+    monkeypatch.setenv("SEDA_PRODUCT_LINE", "OTHER")
+    assert not sb.enabled()
 
 
 def test_listing_handoff_and_wrong_page(monkeypatch):
@@ -69,7 +72,74 @@ def test_listing_handoff_and_wrong_page(monkeypatch):
     browser.close.assert_called_once()
 
 
-def test_worker_uses_lab_chrome_conditions(monkeypatch):
+@pytest.mark.parametrize("line,title", [
+    ("TV", "Smart TV Samsung 55 DU8000"),
+    ("REF", "Geladeira Consul CRM44MK 377L"), ("LDY", "Lavadora Midea 13kg"),
+])
+@pytest.mark.parametrize("run", ["main", "bsr"])
+def test_listing_values_match_between_api_search_and_seleniumbase(monkeypatch, line, title, run):
+    from seda.step00_config import RETAILERS, retailer_listing_url, casas_bahia_search_term
+    from seda.parsers import extract_next_data, parse_listing
+    from seda.casas_bahia import mode3_prices, search_api
+    from test_casas_bahia_browser_api import offer
+    monkeypatch.setenv("SEDA_PRODUCT_LINE", line)
+    url = retailer_listing_url(RETAILERS["casas_bahia"], run)
+    monkeypatch.setattr(browser_api, "fetch_listing", Mock(return_value={"success": False}))
+    monkeypatch.setattr(zenrows_client, "request_url", Mock())
+    data = extract_next_data(_listing_html())
+    data["page"] = "/" + sb.casas_bahia_listing_slugs()[0] + "/b"
+    search = data["props"]["pageProps"]["initialState"]["search"]
+    search["query"]["strbusca"] = search["searchTerm"] = casas_bahia_search_term()
+    if run == "bsr":
+        search["query"]["ordenacao"] = "maisvendidos"
+    product = search["results"]["products"][0]
+    product["title"] = product["name"] = title
+    product["url"] = product["href"] = "https://www.casasbahia.com.br/" + line.lower() + "/p/201"
+    raw = '<script id="__NEXT_DATA__" type="application/json">' + json.dumps(data) + "</script>"
+    price = {"Ofertas": [offer(201, 101, 10037, 900)]}
+    request = sb.browser_listing._request_identity(url)
+    context, _ = browser_api._parser_context(dict(products=[product], queries=search["query"]), request)
+    prepared = search_api._as_next_data_html(context, url)
+    expected, _, _ = mode3_prices.enrich(prepared, url, [price])
+    def parsed(text):
+        return parse_listing(text, "Casas Bahia", "https://www.casasbahia.com.br", url, run_id=run)
+    reference = parsed(expected)
+    assert len(reference) == 1 and reference[0]["product_url"] == product["url"]
+    assert "900" in reference[0]["final_sku_price"]
+
+    # Feed the real UC search form, listing parser and SeleniumBase the same offer.
+    driver = Mock(title="Home", current_url=retailer_listing_url(RETAILERS["casas_bahia"], "main"),
+                  page_source=raw)
+    field, button = Mock(), Mock()
+    field.get_attribute.return_value = search_fallback.search_term()
+    driver.find_elements.side_effect = [[field], [button]]
+    driver.execute_script.return_value = "complete"
+    driver.get.side_effect = lambda target: setattr(driver, "current_url", target)
+    session = search_fallback.SearchSession()
+    session.browser = Mock(driver=driver)
+    monkeypatch.setattr(search_fallback, "_SESSION", session)
+    monkeypatch.setattr(search_fallback, "pace", lambda: None)
+    monkeypatch.setattr(search_fallback.document, "_navigate", Mock(return_value={"success": True}))
+    monkeypatch.setattr(session, "observe_status", Mock())
+    monkeypatch.setattr(session, "listing_prices", Mock(return_value=[price]))
+    monkeypatch.setattr(sb, "_open", Mock(return_value=dict(raw=raw, final=url, responses=[(["price"], price)])))
+    result = listing_modes.fetch_listing(url)
+    assert result["method"] == "uc_search_ssr" and parsed(result["text"]) == reference
+    field.send_keys.assert_called_once_with(search_fallback.search_term())
+    button.click.assert_called_once()
+    sb._open.assert_not_called()
+    monkeypatch.setattr(session, "listing", Mock(side_effect=RuntimeError()))
+    result = listing_modes.fetch_listing(url)
+    assert result["success"] and result["method"] == "seleniumbase_listing"
+    assert parsed(result["text"]) == reference
+    zenrows_client.request_url.assert_not_called()
+
+
+@pytest.mark.parametrize("line,term,slugs", [
+    ("TV", "TV", ["tv"]), ("REF", "geladeira", ["geladeira"]),
+    ("LDY", "maquina de lavar", ["maquina-de-lavar", "máquina-de-lavar"]),
+])
+def test_worker_uses_lab_chrome_conditions(monkeypatch, line, term, slugs):
     import io
     import sys
     from contextlib import nullcontext
@@ -87,7 +157,14 @@ def test_worker_uses_lab_chrome_conditions(monkeypatch):
     monkeypatch.setattr(worker, "observe", lambda _: (list, None))
     monkeypatch.setattr(worker, "emit", Mock())
     home = "https://www.casasbahia.com.br/"
-    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(dict(op="fetch", url=home)) + '\n{"op":"search_casas"}\n'))
+    monkeypatch.setenv("SEDA_PRODUCT_LINE", line)
+    channel = io.StringIO()
+    parent = SimpleNamespace(process=SimpleNamespace(stdin=channel), _read=Mock())
+    monkeypatch.setattr(search_fallback, "pace", lambda: None)
+    SeleniumBaseSession.request(parent, "fetch", home)
+    SeleniumBaseSession.request(parent, "search_casas")
+    channel.seek(0)
+    monkeypatch.setattr(sys, "stdin", channel)
     worker.run()
     settings = launch.call_args.kwargs
     assert settings["uc"] and settings["test"] and settings["ad_block"] and not settings["headless"]
@@ -97,9 +174,9 @@ def test_worker_uses_lab_chrome_conditions(monkeypatch):
     guard.verify_debug_owner.assert_called_once_with(46543)
     driver.activate_cdp_mode.assert_called_once_with(home)
     driver.sleep.assert_called_once_with(3)
-    driver.cdp.type.assert_called_once_with("input", "TV")
+    driver.cdp.type.assert_called_once_with("input", term)
     driver.cdp.click.assert_called_once_with("button")
-    search.wait_for_result.assert_called_once()
+    search.wait_for_result.assert_called_once_with(driver.cdp.evaluate, slugs)
 
 
 def page(source, *, seller=22161, sku=55071153, pid=87459673):
@@ -118,6 +195,81 @@ def page(source, *, seller=22161, sku=55071153, pid=87459673):
     )
     raw = '<script id="__NEXT_DATA__" type="application/json">' + json.dumps(dict(props=dict(initialState=state))) + '</script>'
     return dict(final=source["product_url"], raw=raw, responses=[])
+
+
+@pytest.mark.parametrize("line,title,brand,model,fields", [
+    ("REF", "Geladeira Consul Multidoor 377L", "Consul", "CRM44MK",
+     {"ref_refrigerator_type": "Multidoor", "ref_capacity": "377L"}),
+    ("LDY", "Lavadora Midea 13kg", "Midea", "MF201W110WB/WK-01",
+     {"ldy_capacity": "13kg", "ldy_color": "Branco", "ldy_loading_type": "Front load"}),
+])
+def test_appliance_detail_matches_mode3_through_output(monkeypatch, line, title, brand, model, fields):
+    from seda.parsers import extract_next_data
+    from seda.casas_bahia import detail_api, review_api, price_api, price_backups
+    from seda.step15_final_output import final_output_columns
+    from test_casas_bahia_browser_api import offer
+    monkeypatch.setenv("SEDA_PRODUCT_LINE", line)
+    source = row(product_line=line, sku="", retailer_sku_name=title,
+                 product_url=f"https://www.casasbahia.com.br/{sb.casas_bahia_listing_slugs()[0]}/p/55071153")
+    captured = page(source)
+    state = extract_next_data(captured["raw"])["props"]["initialState"]
+    state["Product"]["product"].update(
+        name=title, brand={"name": brand}, description=f"Especificacoes Tecnicas Modelo: {model} Cor: Branco",
+        specGroups=[dict(name="Especificacoes Tecnicas", specs=[
+            dict(name="Modelo", value=model), dict(name="Cor", value="Branco"),
+            dict(name="Acesso ao cesto", value="Porta frontal")])])
+    state["Product"]["sku"]["name"] = title + " - 110V"
+    captured["raw"] = '<script id="__NEXT_DATA__" type="application/json">' + json.dumps(
+        dict(props=dict(initialState=state))) + "</script>"
+    price = {"Ofertas": [offer(55071153, 87459673, 22161, 2250)]}
+    pickup = {"prazo": {"textoFormatado": "2h"}}
+    freight = {"options": [{"name": "Normal", "deadline": "3 dias"}]}
+    products = [{"title": title}, {"title": "Smart TV Samsung 55"}]
+    captured["responses"] = [
+        (["price"], price),
+        (["pickup", "55071153", "22161"], pickup),
+        (["freight", "55071153", "22161"], freight),
+        (["similar", "87459673", "55071153", "similar_itens"], {"data": {"products": products}}),
+    ]
+    api_row = dict(source)
+    for stage in ("PRODUCT_SOURCE", "REVIEW", "RECS", "FREIGHT", "PICKUP"):
+        monkeypatch.setenv("SEDA_CASAS_BAHIA_" + stage + "_API", "1")
+    monkeypatch.setenv("SEDA_CASAS_BAHIA_API_ENRICH", "1")
+    def stub(method, **values):
+        monkeypatch.setattr(detail_api, method, Mock(return_value=dict(success=True, **values)))
+    stub("fetch_product_source", detail=detail_api._product_source_detail(state["Product"]))
+    stub("fetch_freight", detail=detail_api._freight_detail(freight))
+    stub("fetch_pickup", detail={"pick_up_availability": detail_api._pickup_text(pickup)})
+    monkeypatch.setattr(detail_api, "fetch_similar_names", Mock(return_value=detail_api._similar_result(products, "api")))
+    monkeypatch.setattr(review_api, "fetch_reviews", Mock(return_value=dict(
+        success=True, general=review_api._review_general(state["Review"]), reviews=["Good"])))
+    fetch = price_backups.PriceBackupFetcher("search")
+    monkeypatch.setattr(fetch, "session", Mock())
+    monkeypatch.setattr(price_api, "_headers", lambda: {})
+    monkeypatch.setattr(price_api, "_params", lambda: {})
+    monkeypatch.setattr(browser_api, "_frame", Mock())
+    monkeypatch.setattr(browser_api, "_browser_fetch", Mock(return_value=({"status_code": 200}, price)))
+    detail._merge_casas_bahia_apis(api_row, price_fetcher=fetch, price_cache={})
+    fetch.session.prepare.assert_called_once()
+    monkeypatch.setattr(sb, "_open", Mock(return_value=captured))
+    trace = []
+    detail._recover_casas_seleniumbase(source, trace, 1)
+    assert trace[0]["success"] and source["final_sku_price"] == "R$2.250,00"
+    assert "3 dias" in source["delivery_availability"] and "2h" in source["pick_up_availability"]
+    now = datetime.now()
+    final, expected = _format_row(source, now), _format_row(api_row, now)
+    columns = final_output_columns()
+    assert {k: final[k] for k in columns} == {k: expected[k] for k in columns}
+    assert [_db_value(k, final[k]) for k in columns] == [_db_value(k, expected[k]) for k in columns]
+    assert final["sku"] == api_row["sku"] == model
+    for key, value in fields.items():
+        assert final[key] == api_row[key] == value
+    assert not source.get("screen_size")
+    wrong = row(product_line=line, sku="")
+    original = dict(wrong)
+    monkeypatch.setattr(sb, "_open", Mock(return_value=page(wrong)))
+    detail._recover_casas_seleniumbase(wrong, trace, 2)
+    assert not trace[-1]["success"] and original == wrong
 
 
 def test_detail_without_api_through_publication(monkeypatch):

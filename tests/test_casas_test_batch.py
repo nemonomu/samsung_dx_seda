@@ -43,7 +43,7 @@ class TestBatch(unittest.TestCase):
             stub = temp / "python.bat"
             stub.write_text(
                 '@echo off\n'
-                '>> "%CAPTURE%" echo %* ^| %SEDA_DB_FINAL_TABLE_TV% ^| %SEDA_DB_FINAL_TABLE_REF% ^| %SEDA_DB_FINAL_TABLE_LDY% ^| %SEDA_TEST_RUN% ^| %SEDA_FORCE_DATED_RUN_ROOT% ^| %SEDA_CASAS_BAHIA_LISTING_MODE%\n'
+                '>> "%CAPTURE%" echo %* ^| sb=%SEDA_CASAS_BAHIA_SELENIUMBASE% ^| %SEDA_DB_FINAL_TABLE_TV% ^| %SEDA_DB_FINAL_TABLE_REF% ^| %SEDA_DB_FINAL_TABLE_LDY% ^| %SEDA_TEST_RUN% ^| %SEDA_FORCE_DATED_RUN_ROOT% ^| %SEDA_CASAS_BAHIA_LISTING_MODE%\n'
                 'exit /b 0\n', encoding="ascii",
             )
             env = {
@@ -71,6 +71,7 @@ class TestBatch(unittest.TestCase):
             calls = capture.read_text().splitlines()
             self.assertEqual(len(calls), 3)
             self.assertTrue(all(line.endswith("| 1 | 1 | 3") for line in calls))
+            self.assertTrue(all("| sb=1 |" in line for line in calls))
 
     def test_resume_uses_only_test_run_files(self):
         with tempfile.TemporaryDirectory() as directory:

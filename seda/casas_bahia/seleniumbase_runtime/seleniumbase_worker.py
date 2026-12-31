@@ -163,9 +163,9 @@ def run():
             try:
                 responses = reset() if reset else []
                 if item["op"] == "search_casas":
-                    sb.cdp.type(INPUT, "TV")
+                    sb.cdp.type(INPUT, item["term"])
                     sb.cdp.click(SUBMIT)
-                    wait_for_result(sb.cdp.evaluate)
+                    wait_for_result(sb.cdp.evaluate, item["slugs"])
                 else:
                     if reset is None:
                         sb.activate_cdp_mode(item["url"])

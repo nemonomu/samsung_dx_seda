@@ -1,4 +1,4 @@
-"""Mode 3 TV only. Keep the SeleniumBase dependency tree outside SEDA."""
+"""Casas mode 3. Keep the SeleniumBase dependency tree outside SEDA."""
 import atexit
 import json
 import os
@@ -9,6 +9,7 @@ import threading
 from urllib.parse import parse_qs, urlsplit
 
 from seda.parsers import sku_from_url
+from seda.step00_config import casas_bahia_listing_slugs
 from . import browser_listing, search_fallback, tv_coverage
 
 RUNTIME = Path(__file__).with_name("seleniumbase_runtime")
@@ -67,7 +68,10 @@ class SeleniumBaseSession:
 
     def request(self, op, url="", detail=False):
         search_fallback.pace()
-        self.process.stdin.write(json.dumps(dict(op=op, url=url, detail=detail)) + "\n")
+        message = dict(op=op, url=url, detail=detail)
+        if op == "search_casas":
+            message.update(term=search_fallback.search_term(), slugs=casas_bahia_listing_slugs())
+        self.process.stdin.write(json.dumps(message) + "\n")
         self.process.stdin.flush()
         return self._read(210 if detail else 90)
 

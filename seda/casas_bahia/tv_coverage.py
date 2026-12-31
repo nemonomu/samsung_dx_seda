@@ -1,7 +1,7 @@
-"""Rank completeness for the Casas TV SeleniumBase workflow."""
+"""Shared rank and failover checks for Casas Bahia mode 3."""
 import os
 
-from seda.step00_config import normalized_product_url, product_line
+from seda.step00_config import CASAS_BAHIA_URLS_BY_PRODUCT_LINE, normalized_product_url, product_line
 
 FAILURE_LIMIT = 5
 
@@ -58,9 +58,13 @@ class IncompleteListing(SystemExit):
 
 
 def enabled():
-    return (product_line() == "TV"
+    return (product_line() in CASAS_BAHIA_URLS_BY_PRODUCT_LINE
             and os.getenv("SEDA_CASAS_BAHIA_LISTING_MODE", "").strip() == "3"
             and os.getenv("SEDA_CASAS_BAHIA_SELENIUMBASE") == "1")
+
+
+def publication_policy():
+    return f"contiguous_{product_line().lower()}"
 
 
 def target(run_id):
@@ -93,12 +97,13 @@ def pages(run_id, configured, maximum, failures, retry_history):
 def validate_ranks(rows, retailer):
     if retailer != "casas_bahia" or not enabled():
         return
+    line = product_line().lower()
     seen = set()
     ranks = {"main": set(), "bsr": set()}
     for row in rows:
         url = normalized_product_url(row.get("product_url"))
         if not url or url in seen:
-            raise RuntimeError("casas_tv_missing_or_duplicate_product_url")
+            raise RuntimeError(f"casas_{line}_missing_or_duplicate_product_url")
         seen.add(url)
         ranked = False
         for run_id, values in ranks.items():
@@ -107,13 +112,13 @@ def validate_ranks(rows, retailer):
                 continue
             token = str(value).strip()
             if not token.isascii() or not token.isdigit() or int(token) in values:
-                raise RuntimeError(f"casas_tv_invalid_or_duplicate_{run_id}_rank")
+                raise RuntimeError(f"casas_{line}_invalid_or_duplicate_{run_id}_rank")
             values.add(int(token))
             ranked = True
         if not ranked:
-            raise RuntimeError("casas_tv_unranked_product")
+            raise RuntimeError(f"casas_{line}_unranked_product")
     for run_id, values in ranks.items():
         expected = set(range(1, target(run_id) + 1))
         if values != expected:
-            raise RuntimeError(f"casas_tv_{run_id}_rank_gap count={len(values)}/{len(expected)} "
+            raise RuntimeError(f"casas_{line}_{run_id}_rank_gap count={len(values)}/{len(expected)} "
                                f"missing={sorted(expected - values)} unexpected={sorted(values - expected)}")

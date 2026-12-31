@@ -327,6 +327,7 @@ def prepare(browser, url, *, restart_browser=None):
 
 
 def _prepare(browser, url, restart_browser):
+    from . import search_fallback, tv_coverage
     requested = listing._request_identity(url)
     browser.start()
     trace = []
@@ -338,10 +339,11 @@ def _prepare(browser, url, restart_browser):
     if not home["success"]:
         return dict(home, trace=trace, document_navigations=len(trace), homepage_ready=False)
     time.sleep(5)
+    search_entry = (search_fallback.is_main_search(requested) if tv_coverage.enabled()
+                    else requested == ("/tv/b", "1", ""))
     for attempt in (1, 2, 3):
         _notice(f"[seda] casas_bahia mode=3 api_document stage=listing attempt={attempt} start")
-        # Only the TV MAIN entry has a verified homepage-search capture.
-        if restart_browser is not None and attempt == 1 and requested == ("/tv/b", "1", ""):
+        if restart_browser is not None and attempt == 1 and search_entry:
             result = _navigate(browser.driver, url, requested, via_search=True)
         else:
             result = _navigate(browser.driver, url, requested)
