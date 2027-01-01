@@ -44,7 +44,14 @@ class BatchPostalCodeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="seda postal ") as temporary:
             root = Path(temporary)
             for name in {case[0] for case in CASES}:
-                shutil.copyfile(ROOT / name, root / name)
+                if name == "run_magalu_tv_ref_ldy_full.bat":
+                    batch = (ROOT / name).read_text(encoding="utf-8")
+                    pinned = r'set "MAGALU_PYTHON=C:\Python311\python.exe"'
+                    self.assertIn(pinned, batch.splitlines())
+                    (root / name).write_text(batch.replace(
+                        pinned, 'set "MAGALU_PYTHON=%~dp0stub\\python.bat"'), encoding="utf-8")
+                else:
+                    shutil.copyfile(ROOT / name, root / name)
             stub = root / "stub"
             stub.mkdir()
             foreign_cwd = root / "scheduler working directory"

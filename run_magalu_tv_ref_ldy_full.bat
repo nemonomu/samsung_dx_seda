@@ -1,5 +1,6 @@
 @echo off
 setlocal
+set "MAGALU_PYTHON=C:\Python311\python.exe"
 set "SEDA_TELEGRAM_RUN_SCOPE=all"
 
 cd /d "%~dp0"
@@ -84,19 +85,23 @@ if not defined SEDA_MAGALU_BROWSER_CLOSE_ON_EXIT set SEDA_MAGALU_BROWSER_CLOSE_O
 set SEDA_MAGALU_SEARCH_FALLBACK_PAGE_SIZES=
 
 call :log "[SEDA] log file: %SEDA_RUN_LOG_FILE%"
+if not exist "%MAGALU_PYTHON%" (
+    call :log "[SEDA] Python not found: %MAGALU_PYTHON%"
+    exit /b 1
+)
 call :prepare_storage
 if errorlevel 1 exit /b 1
 
 call :log "[SEDA] Magalu TV full run started"
-call python -m seda.magalu.magalu_orchestrator --product-line TV --all --skip-local-cleanup
+call "%MAGALU_PYTHON%" -m seda.magalu.magalu_orchestrator --product-line TV --all --skip-local-cleanup
 if errorlevel 1 goto :failed_tv
 
 call :log "[SEDA] Magalu REF full run started"
-call python -m seda.magalu.magalu_orchestrator --product-line REF --all --skip-local-cleanup
+call "%MAGALU_PYTHON%" -m seda.magalu.magalu_orchestrator --product-line REF --all --skip-local-cleanup
 if errorlevel 1 goto :failed_ref
 
 call :log "[SEDA] Magalu LDY full run started"
-call python -m seda.magalu.magalu_orchestrator --product-line LDY --all --skip-local-cleanup
+call "%MAGALU_PYTHON%" -m seda.magalu.magalu_orchestrator --product-line LDY --all --skip-local-cleanup
 if errorlevel 1 goto :failed_ldy
 
 call :log "[SEDA] Magalu TV/REF/LDY full run completed"
@@ -129,13 +134,13 @@ set "SEDA_LOCAL_CLEANUP=1"
 set "SEDA_LOCAL_RETENTION_DAYS=3"
 set "SEDA_LOCAL_CLEANUP_RETAILER=magalu"
 call :log "[SEDA] pruning expired Magalu run data (retention: 3 days)"
-call python -m seda.magalu.step12_local_cleanup >> "%SEDA_RUN_LOG_FILE%" 2>&1
+call "%MAGALU_PYTHON%" -m seda.magalu.step12_local_cleanup >> "%SEDA_RUN_LOG_FILE%" 2>&1
 if errorlevel 1 call :log "[SEDA] WARNING: run data cleanup incomplete; continuing to profile cleanup"
 call :log "[SEDA] pruning stale Magalu profiles"
-call python -m seda.magalu.profile_cleanup prepare >> "%SEDA_RUN_LOG_FILE%" 2>&1
+call "%MAGALU_PYTHON%" -m seda.magalu.profile_cleanup prepare >> "%SEDA_RUN_LOG_FILE%" 2>&1
 if errorlevel 1 call :log "[SEDA] WARNING: profile preparation incomplete; checking capacity separately"
 call :log "[SEDA] checking free disk space before collection"
-call python -m seda.magalu.profile_cleanup capacity >> "%SEDA_RUN_LOG_FILE%" 2>&1
+call "%MAGALU_PYTHON%" -m seda.magalu.profile_cleanup capacity >> "%SEDA_RUN_LOG_FILE%" 2>&1
 if errorlevel 1 (
     call :log "[SEDA] disk space insufficient or unavailable; collection was not started"
     endlocal

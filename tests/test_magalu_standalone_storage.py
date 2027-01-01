@@ -1,7 +1,6 @@
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -26,7 +25,12 @@ class StandaloneBatchStorageTests(unittest.TestCase):
         # networking, environment loading, and real profile/data deletion.
         with tempfile.TemporaryDirectory(prefix="magalu_bat_test_") as directory:
             root = Path(directory)
-            shutil.copyfile(ROOT / BAT, root / BAT)
+            batch = (ROOT / BAT).read_text(encoding="utf-8")
+            pinned = r'set "MAGALU_PYTHON=C:\Python311\python.exe"'
+            self.assertIn(pinned, batch.splitlines())
+            self.assertEqual(batch.count('call "%MAGALU_PYTHON%" -m seda.magalu.'), 6)
+            (root / BAT).write_text(batch.replace(
+                pinned, 'set "MAGALU_PYTHON=%~dp0python.cmd"'), encoding="utf-8")
             (root / "powershell.cmd").write_text(
                 "@echo off\necho 20260923_120000\nexit /b 0\n", encoding="utf-8"
             )
